@@ -537,6 +537,30 @@ class DependencyPinTests(unittest.TestCase):
                 "one install per step, each inside a job step",
             )
 
+    def test_borsapy_installs_without_its_dependencies(self):
+        """borsapy requires tradingview-screener, which PyPI no longer serves,
+        so it is installed with --no-deps after requirements.txt, everywhere
+        the updater's dependencies are installed."""
+        for workflow, label, jobs in ((PAGES, "pages.yml", {"refresh"}), (CI, "ci.yml", {"tests"})):
+            for name in jobs:
+                with self.subTest(workflow=label, job=name):
+                    lines = [
+                        self.code(step)[match.start():].splitlines()[0]
+                        for step in workflow.jobs[name].steps
+                        for match in PIP_INSTALL.finditer(self.code(step))
+                    ]
+                    data = [i for i, line in enumerate(lines) if "requirements.txt" in line.split()]
+                    borsapy = [i for i, line in enumerate(lines) if "requirements-borsapy.txt" in line]
+                    self.assertEqual(len(data), 1, lines)
+                    self.assertEqual(len(borsapy), 1, lines)
+                    self.assertLess(data[0], borsapy[0])
+                    self.assertIn("--no-deps", lines[borsapy[0]].split())
+        for workflow in (PAGES, CI):
+            for match in re.finditer(r"[^\n]*requirements-borsapy\.txt[^\n]*", workflow.code):
+                line = match.group(0)
+                if PIP_INSTALL.search(line):
+                    self.assertIn("--no-deps", line.split())
+
     def test_pip_caches_are_keyed_on_the_constraints(self):
         """A cached wheel set from before a re-lock is never restored."""
         for workflow, label in ((PAGES, "pages.yml"), (CI, "ci.yml")):

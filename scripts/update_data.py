@@ -17,14 +17,20 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-import borsapy as bp
-
 if __package__:
+    from . import tradingview_screener_stub
     from .market_calendar import ISTANBUL, market_closures, session_date
     from .snapshot_schema import validate_snapshot
 else:  # run as `python scripts/update_data.py`
+    import tradingview_screener_stub
     from market_calendar import ISTANBUL, market_closures, session_date
     from snapshot_schema import validate_snapshot
+
+# borsapy imports tradingview_screener at load time; the package is gone from
+# PyPI, so stand in for it when it isn't installed (the scanner is never used).
+tradingview_screener_stub.install()
+
+import borsapy as bp  # noqa: E402  (must follow the placeholder)
 
 
 TROY_OUNCE_GRAMS = 31.1034768

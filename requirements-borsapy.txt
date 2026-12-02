@@ -1,0 +1,5 @@
+# Installed with `pip install --no-deps`: borsapy 0.10.2 requires
+# tradingview-screener, which PyPI no longer serves and Vade never uses.
+# Its other runtime dependencies are listed in requirements.txt, and
+# scripts/tradingview_screener_stub.py stands in for the missing module.
+borsapy==0.10.2
