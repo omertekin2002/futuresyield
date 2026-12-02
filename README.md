@@ -612,6 +612,16 @@ for Python 3.10 and newer, with environment markers where versions differ
 hourly refresh without a commit here; `tests/test_workflows.py` fails if an
 install leaves it out.
 
+**The refresh doesn't need PyPI.** The Pages workflow's `refresh` job installs
+only from a wheelhouse kept in the Actions cache, with `--no-index`, so a
+package PyPI stops serving, or a PyPI outage, can't stop the hourly refresh
+while the lock is unchanged. The cache key covers the runner OS, the Python
+version and the hashes of `requirements.txt`, `requirements-borsapy.txt` and
+`constraints.txt`. On a miss the job downloads the wheels from PyPI with the
+same constraints (about 140 MB) and saves them at once, before the tests run.
+The `archive` job installs `holidays` from the same wheelhouse when it is
+cached, and from PyPI otherwise. CI keeps installing from PyPI.
+
 **Why borsapy is installed with `--no-deps`.** borsapy 0.10.2 (and 0.11.0)
 requires `tradingview-screener`, which was removed from PyPI and GitHub, so a
 normal install can no longer resolve. Vade never uses the borsapy stock scanner
@@ -641,6 +651,11 @@ its new metadata (minus `tradingview-screener`) and re-record the responses as t
 with `-c constraints.txt` and run the tests. `tests/test_constraints.py` fails,
 offline, while a direct pin and `constraints.txt` disagree, and, with borsapy
 installed, while `requirements.txt` misses one of borsapy's dependencies.
+
+Re-locking changes the refresh's wheelhouse cache key, so the first Pages run
+after it reaches `main` downloads the new wheels from PyPI once and caches them;
+later runs install from the cache again. That first run needs PyPI to serve
+every pinned package.
 
 **Recorded-response tests.** `tests/test_update_data_replay.py` runs the
 updater end to end, offline, against real borsapy 0.10.2 responses recorded in
@@ -867,7 +882,8 @@ is missing, and lints both workflows with a pinned, checksum-verified
 every job has a timeout, `archive` doesn't wait on the Pages build, write
 permissions stay per job, every action is on its Node 24 major, and every
 `data-history` fetch goes through `scripts/fetch_history.sh`, every
-`pip install` passes `--constraint constraints.txt`, and CI keeps running on
+`pip install` passes `--constraint constraints.txt`, the refresh installs only
+from its cached wheelhouse, saved before the tests run, and CI keeps running on
 pushes to `main` and on its weekday schedule with no write permission.
 A separate `smoke` job installs `requirements-dev.txt` and Chromium and runs
 `python -m unittest tests/e2e/test_dashboard_smoke.py -v`, including the
