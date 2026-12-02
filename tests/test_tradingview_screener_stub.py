@@ -69,9 +69,15 @@ class PlaceholderTests(unittest.TestCase):
 
 class InstallTests(unittest.TestCase):
     def test_registers_the_placeholder_when_the_package_is_missing(self):
+        # An environment from before the package vanished may still have it,
+        # so its absence is simulated rather than required.
         out = run("""
             import importlib.util, sys
-            assert importlib.util.find_spec("tradingview_screener") is None, "real package installed"
+            real_find_spec = importlib.util.find_spec
+            importlib.util.find_spec = lambda name, *args: (
+                None if name == "tradingview_screener" else real_find_spec(name, *args)
+            )
+            sys.modules.pop("tradingview_screener", None)
             from scripts import tradingview_screener_stub as stub
             print(stub.install(), stub.install())
             from tradingview_screener import Query, col
