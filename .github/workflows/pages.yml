@@ -38,10 +38,17 @@ jobs:
           cache: pip
           cache-dependency-path: |
             requirements.txt
+            requirements-borsapy.txt
             constraints.txt
 
       - name: Install data dependencies
         run: python -m pip install --requirement requirements.txt --constraint constraints.txt
+
+      # --no-deps: borsapy requires tradingview-screener, which PyPI no longer
+      # serves; requirements.txt lists its other dependencies, and
+      # scripts/tradingview_screener_stub.py stands in for the missing module.
+      - name: Install borsapy without tradingview-screener
+        run: python -m pip install --no-deps --requirement requirements-borsapy.txt --constraint constraints.txt
 
       - name: Run updater tests
         run: python -m unittest discover -s tests -v

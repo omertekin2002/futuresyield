@@ -595,6 +595,7 @@ Python 3.10 or newer is required (the workflow uses Python 3.12).
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt -c constraints.txt
+python -m pip install --no-deps -r requirements-borsapy.txt -c constraints.txt
 python -m unittest discover -s tests -v
 python scripts/update_data.py
 python -m http.server 8000
@@ -602,16 +603,31 @@ python -m http.server 8000
 
 Then open <http://localhost:8000>.
 
-**Pinned dependencies.** `requirements.txt` and `requirements-dev.txt` pin the
-direct dependencies. `constraints.txt` pins everything they pull in as well,
+**Pinned dependencies.** `requirements.txt`, `requirements-borsapy.txt` and
+`requirements-dev.txt` name the direct dependencies. `constraints.txt` pins
+everything they pull in as well,
 for Python 3.10 and newer, with environment markers where versions differ
 (numpy and pandas do). Every `pip install` in the Pages and CI workflows passes
 `--constraint constraints.txt`, so a new upstream release can't change the
 hourly refresh without a commit here; `tests/test_workflows.py` fails if an
 install leaves it out.
 
-**Updating dependencies.** Edit the pin in `requirements.txt` (or
-`requirements-dev.txt`), then regenerate the constraints with
+**Why borsapy is installed with `--no-deps`.** borsapy 0.10.2 (and 0.11.0)
+requires `tradingview-screener`, which was removed from PyPI and GitHub, so a
+normal install can no longer resolve. Vade never uses the borsapy stock scanner
+that needs it. So borsapy sits alone in `requirements-borsapy.txt` and is
+installed with `--no-deps`; its other dependencies are listed in
+`requirements.txt` with the lower bounds borsapy declares; the lock leaves
+`tradingview-screener` out through `constraints-exclude.txt`; and
+`scripts/tradingview_screener_stub.py` registers a placeholder module before
+`scripts/update_data.py` imports borsapy, which raises a clear error if
+anything ever calls it. If the real package is installed, it is used instead.
+`tests/test_constraints.py` checks that list against borsapy's metadata
+wherever borsapy is installed.
+
+**Updating dependencies.** Edit the pin in `requirements.txt`,
+`requirements-borsapy.txt` or `requirements-dev.txt`, then regenerate the
+constraints with
 [uv](https://docs.astral.sh/uv/) and network access:
 
 ```bash
@@ -619,10 +635,12 @@ bash scripts/lock_dependencies.sh            # keeps every other pin that still 
 bash scripts/lock_dependencies.sh --upgrade  # resolves everything afresh
 ```
 
-If borsapy changed, re-record the responses as the
+If borsapy changed, update its dependency list in `requirements.txt` to match
+its new metadata (minus `tradingview-screener`) and re-record the responses as the
 [fixtures README](tests/fixtures/borsapy/README.md) describes. Then reinstall
 with `-c constraints.txt` and run the tests. `tests/test_constraints.py` fails,
-offline, while a direct pin and `constraints.txt` disagree.
+offline, while a direct pin and `constraints.txt` disagree, and, with borsapy
+installed, while `requirements.txt` misses one of borsapy's dependencies.
 
 **Recorded-response tests.** `tests/test_update_data_replay.py` runs the
 updater end to end, offline, against real borsapy 0.10.2 responses recorded in
