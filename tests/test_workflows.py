@@ -5,6 +5,8 @@ the live site and its archive safe: every job has a timeout, the end-of-day
 archive never waits on the Pages build, permissions stay per job, the Pages
 actions run on Node 24, and every data-history fetch goes through
 scripts/fetch_history.sh, and every pip install is held to constraints.txt.
+The refresh installs only from a cached wheelhouse keyed on every dependency
+file, saved before the tests run, and the archive uses it when it is there.
 CI runs on every push, main included, and once a weekday after the end-of-day
 archive, and never gets a write scope. actionlint (run in CI's static job)
 checks the syntax; this checks the design.
@@ -27,6 +29,9 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 # The first major of each action that runs on Node 24 rather than Node 20.
 NODE24_MAJOR = {
     "actions/checkout": 5,
+    "actions/cache": 5,
+    "actions/cache/restore": 5,
+    "actions/cache/save": 5,
     "actions/setup-python": 6,
     "actions/upload-artifact": 6,
     "actions/download-artifact": 7,
@@ -37,7 +42,13 @@ NODE24_MAJOR = {
 
 FETCH_STEP = 'bash scripts/fetch_history.sh "$RUNNER_TEMP/data-history"'
 PIP_INSTALL = re.compile(r"\bpip3?\s+install\b")
+PIP_DOWNLOAD = re.compile(r"\bpip3?\s+download\b")
 CONSTRAINT = "--constraint constraints.txt"
+
+# The refresh's dependency wheels: the cache path, and how run: steps name it.
+WHEELHOUSE_PATH = "${{ runner.temp }}/wheelhouse"
+WHEELHOUSE = '"$RUNNER_TEMP/wheelhouse"'
+DEPENDENCY_FILES = {"requirements.txt", "requirements-borsapy.txt", "constraints.txt"}
 
 
 class Job:
@@ -174,6 +185,36 @@ def steps_matching(workflow, needle):
         name for name, job in workflow.jobs.items()
         if any(needle in step for step in job.steps)
     }
+
+
+def code(text):
+    """`text` without its comment lines."""
+    return "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
+def commands(step, pattern):
+    """Each line of a step's code that runs `pattern` (pip install, pip
+    download), from the command to the end of its line."""
+    text = code(step)
+    return [text[match.start():].splitlines()[0] for match in pattern.finditer(text)]
+
+
+def step_field(step, key):
+    """A step's one-line `key: value` (`- name:` included), or None."""
+    match = re.search(rf"^\s*(?:- )?{re.escape(key)}:[ \t]*(.*)$", step, re.MULTILINE)
+    return match.group(1).strip() if match else None
+
+
+def uses_action(step, action):
+    return re.search(rf"^\s*(?:- )?uses:\s*{re.escape(action)}@", step, re.MULTILINE) is not None
+
+
+def hashed_files(key):
+    """The files a cache key's hashFiles(...) covers."""
+    match = re.search(r"hashFiles\(([^)]*)\)", key or "")
+    return set(re.findall(r"'([^']+)'", match.group(1))) if match else set()
 
 
 def filter_values(lines, key):
@@ -502,9 +543,7 @@ class DependencyPinTests(unittest.TestCase):
 
     @staticmethod
     def code(step):
-        return "\n".join(
-            line for line in step.splitlines() if not line.lstrip().startswith("#")
-        )
+        return code(step)
 
     def install_steps(self, workflow):
         return [
@@ -515,12 +554,16 @@ class DependencyPinTests(unittest.TestCase):
         ]
 
     def test_every_pip_install_passes_the_constraints(self):
+        """Installs and the wheelhouse's downloads alike."""
+        checked = 0
         for workflow, label in ((PAGES, "pages.yml"), (CI, "ci.yml")):
-            for name, step in self.install_steps(workflow):
-                with self.subTest(workflow=label, job=name, step=step.splitlines()[0]):
-                    for install in PIP_INSTALL.finditer(self.code(step)):
-                        line = self.code(step)[install.start():].splitlines()[0]
-                        self.assertIn(CONSTRAINT, line)
+            for name, job in workflow.jobs.items():
+                for step in job.steps:
+                    for line in commands(step, PIP_INSTALL) + commands(step, PIP_DOWNLOAD):
+                        with self.subTest(workflow=label, job=name, command=line):
+                            self.assertIn(CONSTRAINT, line)
+                            checked += 1
+        self.assertGreaterEqual(checked, 8)
 
     def test_the_reader_finds_every_install(self):
         """Guards the check above: an install it can't see isn't checked."""
@@ -558,14 +601,27 @@ class DependencyPinTests(unittest.TestCase):
         for workflow in (PAGES, CI):
             for match in re.finditer(r"[^\n]*requirements-borsapy\.txt[^\n]*", workflow.code):
                 line = match.group(0)
-                if PIP_INSTALL.search(line):
+                if PIP_INSTALL.search(line) or PIP_DOWNLOAD.search(line):
                     self.assertIn("--no-deps", line.split())
+
+    def test_nothing_fetches_tradingview_screener(self):
+        for workflow, label in ((PAGES, "pages.yml"), (CI, "ci.yml")):
+            for job in workflow.jobs.values():
+                for step in job.steps:
+                    for line in commands(step, PIP_INSTALL) + commands(step, PIP_DOWNLOAD):
+                        with self.subTest(workflow=label, command=line):
+                            self.assertNotRegex(line.lower(), r"tradingview[-_.]screener")
 
     def test_pip_caches_are_keyed_on_the_constraints(self):
         """A cached wheel set from before a re-lock is never restored."""
+        checked = 0
         for workflow, label in ((PAGES, "pages.yml"), (CI, "ci.yml")):
             for name, job in workflow.jobs.items():
                 for step in job.steps:
+                    if uses_action(step, "actions/cache") or uses_action(step, "actions/cache/restore"):
+                        with self.subTest(workflow=label, job=name, cache="actions/cache"):
+                            self.assertIn("constraints.txt", hashed_files(step_field(step, "key")))
+                            checked += 1
                     if "cache: pip" not in step:
                         continue
                     with self.subTest(workflow=label, job=name):
@@ -585,6 +641,114 @@ class DependencyPinTests(unittest.TestCase):
                                 )
                             )
                         self.assertIn("constraints.txt", paths.split())
+                        checked += 1
+        self.assertGreater(checked, 0, "no dependency cache found")
+
+
+class WheelhouseTests(unittest.TestCase):
+    """The refresh installs from a wheelhouse kept in the Actions cache, so a
+    package PyPI stops serving, or a PyPI outage, can't stop it while the lock
+    is unchanged; the archive installs holidays from it when it is there."""
+
+    def setUp(self):
+        self.refresh = PAGES.jobs["refresh"].steps
+        self.archive = PAGES.jobs["archive"].steps
+
+    @staticmethod
+    def index(steps, predicate, what):
+        found = [i for i, step in enumerate(steps) if predicate(step)]
+        if len(found) != 1:
+            raise AssertionError(f"expected one {what} step, found {len(found)}")
+        return found[0]
+
+    def restore(self, steps):
+        return steps[self.index(steps, lambda s: uses_action(s, "actions/cache/restore"), "restore")]
+
+    def test_refresh_installs_only_from_the_wheelhouse(self):
+        installs = [line for step in self.refresh for line in commands(step, PIP_INSTALL)]
+        self.assertEqual(len(installs), 2, installs)
+        for line in installs:
+            with self.subTest(command=line):
+                self.assertIn("--no-index", line.split())
+                self.assertIn(f"--find-links {WHEELHOUSE}", line)
+
+    def test_wheelhouse_key_covers_os_python_and_every_dependency_file(self):
+        keys = {}
+        for name in ("refresh", "archive"):
+            with self.subTest(job=name):
+                steps = PAGES.jobs[name].steps
+                restore = self.restore(steps)
+                key = step_field(restore, "key")
+                keys[name] = key
+                self.assertEqual(step_field(restore, "path"), WHEELHOUSE_PATH)
+                self.assertEqual(step_field(restore, "id"), "wheelhouse")
+                self.assertIn("${{ runner.os }}", key)
+                self.assertIn("${{ env.PYTHON_VERSION }}", key)
+                self.assertEqual(hashed_files(key), DEPENDENCY_FILES)
+                # The key's Python version is the one the job installs into.
+                setup = steps[self.index(steps, lambda s: uses_action(s, "actions/setup-python"), "setup-python")]
+                self.assertEqual(step_field(setup, "python-version"), "${{ env.PYTHON_VERSION }}")
+        self.assertEqual(keys["refresh"], keys["archive"], "the archive reads the refresh's wheelhouse")
+        self.assertRegex(PAGES.header, r'(?m)^  PYTHON_VERSION: "3\.\d+"$')
+
+    def test_a_miss_downloads_with_the_constraints_and_saves_before_the_tests(self):
+        steps = self.refresh
+        restore = self.index(steps, lambda s: uses_action(s, "actions/cache/restore"), "restore")
+        download = self.index(steps, lambda s: commands(s, PIP_DOWNLOAD), "download")
+        save = self.index(steps, lambda s: uses_action(s, "actions/cache/save"), "save")
+        first_install = min(i for i, s in enumerate(steps) if commands(s, PIP_INSTALL))
+        tests = self.index(steps, lambda s: "python -m unittest discover -s tests" in s, "tests")
+        updater = self.index(steps, lambda s: "python scripts/update_data.py" in s, "updater")
+        self.assertEqual(
+            [restore, download, save, first_install, tests, updater],
+            sorted([restore, download, save, first_install, tests, updater]),
+            "restore, download, save, install, then tests and updater",
+        )
+        for i in (download, save):
+            with self.subTest(step=steps[i].splitlines()[0]):
+                self.assertEqual(step_field(steps[i], "if"), "steps.wheelhouse.outputs.cache-hit != 'true'")
+        self.assertEqual(step_field(steps[save], "path"), WHEELHOUSE_PATH)
+        self.assertEqual(
+            step_field(steps[save], "key"), "${{ steps.wheelhouse.outputs.cache-primary-key }}"
+        )
+        # actions/cache saves only when the job ends, after the tests.
+        self.assertNotRegex(PAGES.code, r"uses:\s*actions/cache@")
+
+        downloads = commands(steps[download], PIP_DOWNLOAD)
+        self.assertEqual(len(downloads), 2, downloads)
+        data, borsapy = downloads
+        self.assertIn("--requirement requirements.txt", data)
+        self.assertIn("--requirement requirements-borsapy.txt", borsapy)
+        self.assertIn("--no-deps", borsapy.split())
+        for line in downloads:
+            with self.subTest(command=line):
+                self.assertIn(f"--dest {WHEELHOUSE}", line)
+                self.assertIn(CONSTRAINT, line)
+
+    def test_archive_reads_the_wheelhouse_and_falls_back_to_pypi(self):
+        steps = self.archive
+        restore = self.index(steps, lambda s: uses_action(s, "actions/cache/restore"), "restore")
+        self.assertFalse(
+            [s for s in steps if uses_action(s, "actions/cache/save") or commands(s, PIP_DOWNLOAD)],
+            "the archive only reads the wheelhouse",
+        )
+        installs = {
+            step_field(step, "if"): (i, commands(step, PIP_INSTALL))
+            for i, step in enumerate(steps) if commands(step, PIP_INSTALL)
+        }
+        self.assertEqual(
+            set(installs),
+            {"steps.wheelhouse.outputs.cache-hit == 'true'",
+             "steps.wheelhouse.outputs.cache-hit != 'true'"},
+        )
+        for condition, (i, lines) in installs.items():
+            with self.subTest(condition=condition):
+                self.assertGreater(i, restore)
+                self.assertEqual(len(lines), 1)
+                self.assertIn("'^holidays=='", lines[0])
+                cached = condition.endswith("== 'true'")
+                self.assertEqual("--no-index" in lines[0].split(), cached)
+                self.assertEqual(f"--find-links {WHEELHOUSE}" in lines[0], cached)
 
 
 if __name__ == "__main__":
