@@ -24,7 +24,7 @@ import threading
 import unittest
 from urllib.parse import parse_qsl, urlsplit
 
-from scripts import build_history_series
+from scripts import build_calendar, build_history_series
 
 try:
     from playwright.sync_api import expect, sync_playwright
@@ -58,6 +58,9 @@ HISTORY_LABELS = {
     "2026-09-30": "30 Sept 2026",
     "2026-10-05": "05 Oct 2026",
     "2026-10-06": "06 Oct 2026",
+    # The year-end closes of the year-change tests (YEAR_END_CLOSES below).
+    "2026-12-30": "30 Dec 2026",
+    "2026-12-31": "31 Dec 2026",
 }
 LIVE_LABEL = "07 Oct 2026"
 # The browser clock for every test unless it sets its own: late on the
@@ -7959,6 +7962,456 @@ class DashboardSmokeTests(unittest.TestCase):
                 self.load_history(len(HISTORY_FIXTURE))
                 self.assert_no_sideways_scroll()
                 self.assert_accessible(f"near expiry at {viewport or 'desktop'}")
+
+    # The Dec 2026 expiry and the 2027 year change. Every market's Dec 2026
+    # contract matures on Thursday 31 Dec 2026; Friday 1 Jan 2027 is New
+    # Year's Day, a VİOP holiday, and Monday 4 Jan 2027 the next session.
+
+    # The archived closes before the year change, each with its price factor.
+    YEAR_END_CLOSES = {"2026-12-30": 1.03, "2026-12-31": 1.04}
+    # The live snapshots' price factors, by market date.
+    YEAR_END_LIVE = {"2026-12-31": 1.04, "2027-01-04": 1.05}
+    NEW_YEAR_SESSION = "2027-01-04"
+    NEW_YEAR_SESSION_LABEL = "04 Jan 2027"
+
+    def year_end_day(self, day, factor, generated_at=None):
+        """A test-only snapshot of day: the fixture with every price scaled by
+        factor and its trade and spot times moved to day, counted from day as
+        the updater counts it, with the contracts matured before it dropped."""
+        snapshot = derive_day(self.snapshot, day, factor)
+        snapshot["test_fixture"] = (
+            f"Test fixture: {FIXTURE.name} with every price scaled by {factor}, "
+            f"counted from {day}. Not market data."
+        )
+        if generated_at:
+            snapshot["generated_at"] = generated_at
+        for market in snapshot["markets"].values():
+            spot = market["spot"]["last"]
+            trend = (market.get("spot_trend") or {}).get("daily_factor")
+            market["contracts"] = [c for c in market["contracts"] if c["maturity_date"] >= day]
+            for contract in market["contracts"]:
+                days = contract["days_to_maturity"]
+                self.assertEqual(
+                    days, (date.fromisoformat(contract["maturity_date"]) - date.fromisoformat(day)).days
+                )
+                last = contract.get("last")
+                premium = (last / spot - 1) * 100 if isinstance(last, (int, float)) else None
+                contract["premium_percent"] = premium
+                contract["annualized_premium_percent"] = (
+                    premium * 365 / days if premium is not None and days > 0 else None
+                )
+                if isinstance(market.get("contract_size"), (int, float)) and trend:
+                    expected = spot * trend ** days
+                    contract["expected_spot_at_maturity"] = expected
+                    bid = contract.get("bid")
+                    contract["expected_short_profit_try"] = (
+                        (bid - expected) * market["contract_size"] if bid is not None else None
+                    )
+        return snapshot
+
+    def year_end_closes(self, through="2026-12-31"):
+        """The archived year-end closes up to through, by day."""
+        return {
+            day: self.year_end_day(day, factor)
+            for day, factor in self.YEAR_END_CLOSES.items()
+            if day <= through
+        }
+
+    def year_end_live(self, day, generated_at=None):
+        """The live snapshot of day, refreshed at 14:06:12 that day unless given."""
+        return self.year_end_day(
+            day, self.YEAR_END_LIVE[day], generated_at or f"{day}T14:06:12+03:00"
+        )
+
+    def open_year_end(self, live, now, query="", closes=None, clock=False, **options):
+        """Open query with live as the live snapshot and the clock at now, over
+        an archive of closes ({day: snapshot}; the 30 and 31 Dec closes unless
+        given), with the VİOP calendar for 2026 and 2027 the build writes.
+        clock=True installs fake timers, so the test can run the clock on."""
+        closes = self.year_end_closes() if closes is None else closes
+        now = datetime.fromisoformat(now)
+        self.reopen_at(now, **options)
+        self.record_canvas_text()
+        self.serve_snapshot(re.compile(r"/data/market\.json(\?|$)"), live)
+        self.serve_snapshot(self.INDEX_URL, self.history_manifest(closes))
+        for day, close in closes.items():
+            self.serve_close(day, close)
+        bundles = {
+            key: self.history_bundle(key, closes) for key in self.snapshot["market_order"]
+        }
+        self.page.route(
+            self.BUNDLE_URL,
+            lambda route: route.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps(bundles[self.BUNDLE_URL.search(route.request.url).group(1)]),
+            ),
+        )
+        # Built as on 4 Dec 2026, so it covers 2026 and 2027 whenever this runs.
+        calendar = build_calendar.build_calendar(date(2026, 1, 1), date(2026, 12, 4))
+        self.assertEqual((calendar["first_day"], calendar["last_day"]), ("2026-01-01", "2027-12-31"))
+        self.serve_snapshot(self.CALENDAR_URL, calendar)
+        if clock:
+            self.page.clock.install(time=now)
+        self.page.goto(self.base_url + query)
+        expect(self.page.locator("#data-state")).to_have_class(
+            re.compile(r"\bis-(fresh|delayed|closed|historical)\b")
+        )
+
+    def days_note(self, today, session):
+        return (
+            f"Days left and yields adjusted to {today}; prices are from the {session} session."
+        )
+
+    def test_year_change_30_dec_close_counts_days_across_the_year(self):
+        day = "2026-12-30"
+        close = self.year_end_closes()[day]
+        for key in self.snapshot["market_order"]:
+            with self.subTest(market=key):
+                market = close["markets"][key]
+                december = market["contracts"][0]
+                self.assertEqual((december["label"], december["days_to_maturity"]), ("Dec 2026", 1))
+                labels = [c["label"] for c in market["contracts"]]
+                self.open_year_end(
+                    self.year_end_live(self.NEW_YEAR_SESSION), "2027-01-04T14:30:00+03:00",
+                    f"?date={day}&market={key}&maturity=2026-12&period=annualized",
+                )
+                self.assert_historical(day)
+                self.assert_market(key, close)
+                # An archived close keeps its stored days, in 2027 too.
+                self.assert_note(None)
+                expect(self.page.locator("#contract-rows strong")).to_have_text(labels)
+                self.assertEqual(
+                    self.column("#contract-rows", "Days left"),
+                    [str(c["days_to_maturity"]) for c in market["contracts"]],
+                )
+                # Dec 2026 is near expiry on the board, the yield chart and the inspector.
+                expect(self.page.locator("#contract-rows .expiry-tag")).to_have_count(1)
+                expect(
+                    self.page.locator("#contract-rows > tr").first.locator(".expiry-tag")
+                ).to_contain_text("near expiry, 1 day to maturity")
+                self.assertEqual(
+                    [(p["label"], p["near"]) for p in self.yield_points()],
+                    [(label, label == "Dec 2026") for label in labels],
+                )
+                expect(self.page.locator('#yield-key [data-key-entry="near-expiry"]')).to_contain_text(
+                    "Near expiry: 1 with fewer than 7 days left"
+                )
+                expect(self.page.locator("#inspector-name")).to_have_text("Dec 2026")
+                rows = self.inspector()
+                self.assertEqual(rows["days"]["value"], "1")
+                self.assertEqual(rows["near-expiry"]["value"], "1 day left")
+                expect(self.page.locator('#inspector [data-item="days"] .expiry-tag')).to_be_visible()
+
+        # The live fixture of 07 Oct, opened on 30 Dec: the page counts each
+        # contract's days itself, across the year boundary.
+        today = date(2026, 12, 30)
+        for key in self.snapshot["market_order"]:
+            with self.subTest(recounted=key):
+                live = self.snapshot["markets"][key]
+                remaining = [c for c in live["contracts"] if c["maturity_date"] >= today.isoformat()]
+                self.open_year_end(self.snapshot, "2026-12-30T12:00:00+03:00", f"?market={key}")
+                self.assert_note("30 Dec 2026")
+                expect(self.page.locator("#contract-rows strong")).to_have_text(
+                    [c["label"] for c in remaining]
+                )
+                days = self.column("#contract-rows", "Days left")
+                self.assertEqual(days, [
+                    str((date.fromisoformat(c["maturity_date"]) - today).days) for c in remaining
+                ])
+                self.assertEqual(days[0], "1")
+                expect(
+                    self.page.locator("#contract-rows > tr").first.locator(".expiry-tag")
+                ).to_contain_text("near expiry, 1 day to maturity")
+                if key == "USDTRY":
+                    self.assertEqual(remaining[1]["label"], "Jan 2027")
+                    self.assertEqual(days[1], "30")
+
+    def test_year_change_31_dec_contract_matures_with_no_yield(self):
+        live = self.year_end_live("2026-12-31")
+        for key in self.snapshot["market_order"]:
+            with self.subTest(market=key):
+                market = live["markets"][key]
+                december, *others = market["contracts"]
+                self.assertEqual((december["label"], december["days_to_maturity"]), ("Dec 2026", 0))
+                self.open_year_end(
+                    live, "2026-12-31T14:30:00+03:00", f"?market={key}",
+                    closes=self.year_end_closes("2026-12-30"),
+                )
+                page = self.page
+                self.assert_status("is-fresh", "Latest snapshot")
+                self.assert_note(None)
+                self.assertEqual(self.column("#contract-rows", "Days left")[0], "0")
+                for label, *_ in YIELD_COLUMNS:
+                    self.assertEqual(self.column("#contract-rows", label)[0], "—")
+                expect(page.locator("#contract-rows .expiry-tag")).to_have_count(0)
+                # The price curve keeps its last price; nothing uses it as a yield.
+                self.assertEqual(
+                    [p["label"] for p in self.chart_points()],
+                    [c["label"] for c in market["contracts"]],
+                )
+                self.assertEqual(
+                    [p["label"] for p in self.yield_points()], [c["label"] for c in others]
+                )
+                for period, field, digits in (
+                    ("daily", "daily_yield_percent", 4),
+                    ("annualized", "annualized_yield_percent", 2),
+                ):
+                    with self.subTest(period=period):
+                        page.locator(f'[data-yield-period="{period}"]').click()
+                        values = [c[field] for c in others]
+                        peak = max(others, key=lambda c: c[field])
+                        peak_text = f"{peak[field]:+,.{digits}f}%"
+                        name = YIELD_PERIOD_LABELS[period].split(" ")[0]
+                        self.assertTrue(
+                            self.peak_tag().startswith(f"HIGHEST {name.upper()} · {peak_text}"),
+                            self.peak_tag(),
+                        )
+                        summary = page.locator("#yield-summary")
+                        expect(summary).to_contain_text(
+                            f"Highest {name.lower()} yield is {peak_text} at {peak['label']}"
+                        )
+                        expect(summary).not_to_contain_text("Dec 2026")
+                        expect(page.locator("#yield-average-value")).to_have_text(
+                            f"{sum(values) / len(values):+,.{digits}f}%"
+                        )
+                        expect(page.locator("#yield-front-value")).to_have_text(
+                            f"{others[0][field]:+,.{digits}f}%"
+                        )
+
+    def test_year_change_drops_the_matured_dec_2026_contracts(self):
+        live = self.year_end_live("2026-12-31")
+        for now, today, label in (
+            ("2027-01-01T12:00:00+03:00", date(2027, 1, 1), "01 Jan 2027"),
+            ("2027-01-04T12:00:00+03:00", date(2027, 1, 4), "04 Jan 2027"),
+        ):
+            for key in self.snapshot["market_order"]:
+                with self.subTest(now=now, market=key):
+                    market = live["markets"][key]
+                    self.assertEqual(market["contracts"][0]["label"], "Dec 2026")
+                    remaining = market["contracts"][1:]
+                    labels = [c["label"] for c in remaining]
+                    self.open_year_end(live, now, f"?market={key}")
+                    expect(self.page.locator("#days-note")).to_have_text(
+                        self.days_note(label, "31 Dec 2026")
+                    )
+                    expect(self.page.locator("#contract-rows strong")).to_have_text(labels)
+                    for kind in ("chartPoints", "yieldChartPoints"):
+                        self.assertEqual([p["label"] for p in self.chart_points(kind)], labels)
+                    expect(self.page.locator(f'[data-market-count="{key}"]')).to_have_text(
+                        f"{len(remaining)} maturities" if len(remaining) > 1 else "1 maturity"
+                    )
+                    days = [(date.fromisoformat(c["maturity_date"]) - today).days for c in remaining]
+                    self.assertEqual(self.column("#contract-rows", "Days left"), [str(d) for d in days])
+                    spot = market["spot"]["last"]
+                    for text, contract, d in zip(
+                        self.column("#contract-rows", "Daily yield · 1D"), remaining, days,
+                    ):
+                        self.assertAlmostEqual(
+                            self.number(text), ((contract["last"] / spot) ** (1 / d) - 1) * 100,
+                            delta=1e-4,
+                        )
+
+    def test_year_change_comparison_with_the_30_dec_close(self):
+        day = "2026-12-30"
+        live = self.year_end_live(self.NEW_YEAR_SESSION)
+        past = self.year_end_closes()[day]
+        for key in self.snapshot["market_order"]:
+            with self.subTest(market=key):
+                self.open_year_end(live, "2027-01-04T14:30:00+03:00", f"?market={key}&compare={day}")
+                self.assert_comparing(day, current=self.NEW_YEAR_SESSION_LABEL)
+                market = live["markets"][key]
+                now_contracts = market["contracts"]
+                then_contracts = past["markets"][key]["contracts"]
+                self.assertEqual(
+                    [c["label"] for c in then_contracts],
+                    ["Dec 2026"] + [c["label"] for c in now_contracts],
+                )
+                for kind, canvas, tooltip_id, field in (
+                    ("chartPoints", "#curve-chart", "#chart-tooltip", "last"),
+                    ("yieldChartPoints", "#yield-chart", "#yield-tooltip", "daily_yield_percent"),
+                ):
+                    with self.subTest(chart=kind):
+                        points = self.chart_points(kind)
+                        self.assertEqual(
+                            [p["label"] for p in points], [c["label"] for c in then_contracts]
+                        )
+                        xs = [p["x"] for p in points]
+                        self.assertEqual(xs, sorted(set(xs)), "x positions are not increasing")
+                        gaps = {round(b - a, 6) for a, b in zip(xs, xs[1:])}
+                        self.assertLessEqual(len(gaps), 1, "maturity slots are unevenly spaced")
+                        # Dec 2026 matured before 4 Jan: only the 30 Dec side has it.
+                        self.assertIsNone(points[0]["current"])
+                        self.assertAlmostEqual(points[0]["compare"], then_contracts[0][field], places=9)
+                        for point, now, then in zip(points[1:], now_contracts, then_contracts[1:]):
+                            self.assertAlmostEqual(point["current"], now[field], places=9)
+                            self.assertAlmostEqual(point["compare"], then[field], places=9)
+                        tooltip = self.page.locator(tooltip_id)
+                        self.hover(canvas, points[0])
+                        expect(tooltip).to_contain_text("Dec 2026")
+                        expect(tooltip).to_contain_text(f"{self.NEW_YEAR_SESSION_LABEL}: not listed")
+                        expect(tooltip).to_contain_text("Δ —")
+                        self.page.mouse.move(0, 0)
+                # A contract on both days compares its own two prices.
+                now, then = now_contracts[0], then_contracts[1]
+                self.hover_label("#curve-chart", now["label"])
+                digits = market["price_digits"]
+                expect(self.page.locator("#chart-tooltip")).to_contain_text(
+                    f"Δ {now['last'] - then['last']:+,.{digits}f} {market['spot_unit']}"
+                )
+                self.page.mouse.move(0, 0)
+
+        # The inspector compares Jan 2027 with its own 30 Dec close.
+        self.open_year_end(
+            live, "2027-01-04T14:30:00+03:00", f"?market=USDTRY&compare={day}&maturity=2027-01",
+        )
+        expect(self.page.locator("#inspector-compare-table")).to_be_visible()
+        jan = lambda snapshot: (
+            snapshot["markets"]["USDTRY"],
+            next(c for c in snapshot["markets"]["USDTRY"]["contracts"] if c["label"] == "Jan 2027"),
+        )
+        self.assert_comparison(self.expected_comparison(jan(live), jan(past)))
+        self.assertEqual(self.comparison_texts("current")["days"], "25")
+        self.assertEqual(self.comparison_texts("compared")["days"], "30")
+
+    def test_year_change_history_keeps_each_contract_to_its_own_closes(self):
+        live = self.year_end_live(self.NEW_YEAR_SESSION)
+        closes = self.year_end_closes()
+        self.open_year_end(live, "2027-01-04T14:30:00+03:00", "?market=USDTRY&maturity=2027-01")
+        expect(self.page.locator("#inspector-name")).to_have_text("Jan 2027")
+        self.load_history(len(closes))
+        rows = self.history_rows()
+        self.assertEqual(
+            [(row["state"], row["day"]) for row in rows],
+            [("listed", self.NEW_YEAR_SESSION), ("gap", None),
+             ("listed", "2026-12-31"), ("listed", "2026-12-30")],
+        )
+        # Each row is Jan 2027's own close, counted across the year.
+        for row, snapshot in zip(
+            [rows[0], rows[2], rows[3]], [live, closes["2026-12-31"], closes["2026-12-30"]],
+        ):
+            with self.subTest(day=row["day"]):
+                market = snapshot["markets"]["USDTRY"]
+                contract = next(c for c in market["contracts"] if c["symbol"] == "USDTRYF2027")
+                self.assertEqual(row["cells"][:4], self.expected_history_row(market, contract))
+        self.assertEqual([rows[i]["cells"][3] for i in (0, 2, 3)], ["25", "29", "30"])
+        # New Year's Day was a VİOP holiday, and the weekend is no gap.
+        self.assertEqual(rows[1]["cells"], ["No session on 1 weekday (New Year's Day)."])
+        self.assertEqual(
+            self.page.evaluate(
+                "() => [...document.querySelectorAll('#inspector-history-rows tr.history-gap')]"
+                ".map((row) => row.dataset.gapKind)"
+            ),
+            ["holiday"],
+        )
+        self.assertEqual(self.gap_band_titles(), ["No session on 1 weekday (New Year's Day)."])
+
+        # A link to the matured Dec 2026 selects nothing on 4 Jan: no other
+        # contract's History stands in for it.
+        self.page.goto(self.base_url + "?market=USDTRY&maturity=2026-12")
+        expect(self.page.locator("#history-notice")).to_have_text(
+            f"No Dec 2026 maturity listed for USD/TRY on {self.NEW_YEAR_SESSION_LABEL}."
+        )
+        expect(self.page.locator("#inspector")).to_be_hidden()
+        self.assertNotIn("maturity", self.url_params())
+
+        # On the 31 Dec close, Dec 2026's History is its own two closes and
+        # ends on the day it matured.
+        day = "2026-12-31"
+        self.page.goto(f"{self.base_url}?date={day}&market=USDTRY&maturity=2026-12")
+        self.assert_historical(day)
+        expect(self.page.locator("#inspector-name")).to_have_text("Dec 2026")
+        self.load_history(len(closes))
+        rows = self.history_rows()
+        self.assertEqual(
+            [(row["state"], row["day"]) for row in rows],
+            [("listed", day), ("listed", "2026-12-30")],
+        )
+        market = closes["2026-12-30"]["markets"]["USDTRY"]
+        self.assertEqual(
+            rows[1]["cells"][:4], self.expected_history_row(market, market["contracts"][0])
+        )
+        matured = closes[day]["markets"]["USDTRY"]
+        last = matured["contracts"][0]["last"]
+        self.assertEqual(rows[0]["cells"][0], f"{last:,.4f}")
+        self.assertEqual(rows[0]["cells"][3], "0")
+
+    def test_year_change_coverage_counts_new_years_day_as_a_market_holiday(self):
+        live = self.year_end_live(self.NEW_YEAR_SESSION)
+        self.open_year_end(live, "2027-01-04T14:30:00+03:00")
+        coverage = self.coverage()
+        expect(coverage).to_be_visible()
+        # Before 4 Jan is archived, 1 Jan is after the latest close.
+        self.assertEqual(
+            coverage.evaluate("(node) => node.textContent"),
+            "2 closes since 30 Dec 2026 · no trading day missing",
+        )
+
+        # Once the 4 Jan close is archived, New Year's Day is a market
+        # holiday between closes, and the weekend is no gap.
+        closes = {
+            **self.year_end_closes(),
+            self.NEW_YEAR_SESSION: self.year_end_live(
+                self.NEW_YEAR_SESSION, f"{self.NEW_YEAR_SESSION}T23:20:00+03:00"
+            ),
+        }
+        self.open_year_end(
+            closes[self.NEW_YEAR_SESSION], "2027-01-04T23:40:00+03:00", closes=closes,
+        )
+        coverage = self.coverage()
+        summary = coverage.locator("summary")
+        expect(summary).to_have_text("no trading day missing (1 market holiday)")
+        self.assertEqual(
+            coverage.evaluate("(node) => node.textContent"),
+            "3 closes since 30 Dec 2026 · no trading day missing (1 market holiday)"
+            "Market holidays, when VİOP held no session."
+            "Fri 01 Jan 2027: market holiday (New Year's Day)",
+        )
+        summary.click()
+        self.assertEqual(
+            self.coverage_gaps(), ["Fri 01 Jan 2027: market holiday (New Year's Day)"]
+        )
+
+    def test_year_change_dated_link_stays_on_its_close_past_a_2027_poll(self):
+        day = "2026-12-30"
+        close = self.year_end_closes()[day]
+        self.open_year_end(
+            self.year_end_live(self.NEW_YEAR_SESSION), "2027-01-04T14:30:00+03:00",
+            f"?date={day}&market=USDTRY", clock=True, permissions=CLIPBOARD_PERMISSIONS,
+        )
+        self.assert_historical(day)
+        polls = self.watch_live_polls()
+        # Past several live polls and a re-read of the history index.
+        self.page.clock.run_for("11:00")
+        self.assert_historical(day)
+        self.assert_market("USDTRY", close)
+        self.assertEqual(polls, [], "a poll fetched live data")
+        self.assert_share_close(day)
+        copied = self.copy_link(f"Copied a link to the close of {HISTORY_LABELS[day]}.")
+        self.assertEqual(self.query(copied)["date"], day)
+        self.page.goto(copied)
+        self.assert_historical(day)
+        self.assert_market("USDTRY", close)
+
+    def test_year_change_status_follows_the_refresh_window(self):
+        # Each clock, the live snapshot's market date and when it was generated.
+        for now, day, generated_at, state, text in (
+            ("2027-01-04T14:30:00+03:00", "2027-01-04", "2027-01-04T14:06:12+03:00",
+             "is-fresh", "Latest snapshot"),
+            # 1 h 53 min old, inside Monday's window.
+            ("2027-01-04T16:00:00+03:00", "2027-01-04", "2027-01-04T14:06:12+03:00",
+             "is-delayed", "Update delayed · snapshot 04 Jan, 14:06 TRT · 1 h old"),
+            # Before Monday's window opens, the last scheduled refresh was
+            # 23:20 on Friday 1 Jan, a weekday like any other; on the holiday
+            # it still carries the 31 Dec session.
+            ("2027-01-04T09:19:00+03:00", "2026-12-31", "2027-01-01T23:20:00+03:00",
+             "is-closed", "Market closed · snapshot 01 Jan, 23:20 TRT"),
+            # 81 h 59 min: a snapshot from before that refresh is late.
+            ("2027-01-04T09:19:00+03:00", "2026-12-31", "2026-12-31T23:20:00+03:00",
+             "is-delayed", "Update delayed · snapshot 31 Dec, 23:20 TRT · 3 days old"),
+        ):
+            with self.subTest(now=now, generated_at=generated_at):
+                self.open_year_end(self.year_end_live(day, generated_at), now)
+                self.assert_status(state, text)
 
     # The History bundle: one file per market, built with the site.
 

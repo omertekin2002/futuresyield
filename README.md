@@ -739,7 +739,13 @@ comparison overlay in headless Chromium for console errors and the main
 rendered values. The browser clock is pinned to the fixture's market date;
 separate cases move it to later Istanbul days and check the recomputed days
 left, yields and carry against hand-computed values, and check the data status
-inside and outside the refresh window, in Istanbul and other time zones. It never touches the
+inside and outside the refresh window, in Istanbul and other time zones. The
+`year_change` cases (`-k year_change`) walk the Dec 2026 expiry into 2027 with
+test-only closes of 30 and 31 Dec 2026 and a live 4 Jan 2027: days left
+counted across the year, the matured contract leaving the board, comparisons
+and History across the roll, New Year's Day as a market holiday in the
+coverage line and History gaps, a dated link staying put, and the data status.
+It never touches the
 network. The `discover` command above skips it, so the updater tests still run
 without a browser.
 
