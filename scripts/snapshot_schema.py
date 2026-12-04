@@ -290,6 +290,20 @@ class Checker:
                 f"must be an ISO timestamp with offset, got {latest.get('updated_at')!r}",
             )
 
+    def spot_at_trade(self, spot: Any, path: str) -> None:
+        """A contract priced against the spot bar that holds its own last
+        trade, instead of its market's spot. Optional; absent when the
+        contract uses the market spot."""
+        if not isinstance(spot, dict):
+            self.fail(path, f"must be an object, got {spot!r}")
+            return
+        self.positive_number(spot, "last", path)
+        if not is_iso_timestamp(spot.get("updated_at")):
+            self.fail(
+                f"{path}.updated_at",
+                f"must be an ISO timestamp with offset, got {spot.get('updated_at')!r}",
+            )
+
     def contract(self, contract: dict[str, Any], path: str) -> None:
         missing = [key for key in CONTRACT_KEYS if key not in contract]
         for key in missing:
@@ -326,6 +340,8 @@ class Checker:
                 f"{path}.updated_at",
                 f"must be an ISO timestamp with offset or null, got {updated_at!r}",
             )
+        if "spot_at_trade" in contract:
+            self.spot_at_trade(contract["spot_at_trade"], f"{path}.spot_at_trade")
 
         status = contract.get("status")
         if "status" in missing:

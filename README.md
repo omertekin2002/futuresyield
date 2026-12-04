@@ -122,7 +122,9 @@ updater waits up to 2 seconds per stream connection for the quotes still
 missing it, and a time TradingView never sends stays unknown. A spot matched to the futures' last trade (below) carries
 `aligned_to`, an ISO timestamp, and `latest`, a positive `last` with an ISO
 `updated_at`; both are optional but come together, so earlier closes still
-validate. The strings
+validate. A contract priced against the spot of its own last trade (below)
+carries `spot_at_trade`, a positive `last` with an ISO `updated_at`; it is
+optional, so earlier closes still validate. The strings
 the dashboard renders must keep the updater's formats: VİOP symbols like
 `USDTRYV2026`, table codes like `F_USDTRY1026`, and labels like `Oct 2026`, so
 markup in upstream data is rejected before it is published. It lists every
@@ -155,9 +157,37 @@ futures before pricing them:
 - Every value built on the spot uses the matched one: premium, daily factor,
   yields, and the USD/TRY spot trend's `end_spot` and projection.
 
-Each market keeps one clock: a contract that last traded earlier in the day
-still uses its market's newest trade. Closes archived before this rule were
-captured without it and stay as published, with no `aligned_to`.
+Closes archived before this rule were captured without it and stay as
+published, with no `aligned_to`.
+
+**Each contract priced against the spot of its own last trade.** The market
+spot matches the newest trade, so a contract that last traded hours earlier
+the same day would otherwise be divided by a spot taken hours after its price,
+and its premium and every yield would carry the spot's move in between. After
+matching the market spot, the updater checks each priced contract:
+
+- If its `updated_at` falls on the market's quote day (the day of its futures
+  clock) and more than 15 minutes (one spot bar) before the market spot's
+  `updated_at`, the updater re-reads the spot from the 15-minute bar that holds
+  that contract's own trade, from the frames it already downloaded (XAU/TRY
+  again combines the XAU/USD and USD/TRY bars that hold it).
+- The contract's `premium_percent`, `annualized_premium_percent`,
+  `daily_yield_factor` and daily, monthly and annualized yields are computed
+  with the same formulas against that spot, and the contract records it as
+  `spot_at_trade: { "last", "updated_at" }`, the bar's close and start.
+- A contract within one bar of the market spot, with no trade time, a trade on
+  an earlier day (already tagged **stale**), or a trade no recorded bar holds
+  keeps the market spot and has no `spot_at_trade`; so does one whose bar
+  can't be read, with a `Warning:` line. A rate is never interpolated.
+- The market's `spot` block, the header, the price chart's spot line and the
+  USD/TRY carry projection (`expected_spot_at_maturity`,
+  `expected_short_profit_try`) keep the market spot.
+
+The inspector's Spot, Spot time, premium and yield arithmetic use the
+contract's own spot when it has one, with a line such as `Spot 66.1000 from the
+12:00 TRT bar, matched to this contract's last trade at 12:08 (the market spot
+in the header, 66.2500, is from 18:00).`. So do the Comparison table and the
+CSV's `spot` column, and the CSV's `contract_spot_time` gives that bar's start.
 
 **A spot taken after the futures' last trade.** The page applies the updater's
 rule itself: a spot with no `aligned_to` whose `updated_at` is more than 15
@@ -501,9 +531,10 @@ example `vade-USDTRY-2026-10-07-vs-2026-09-30.csv`.
   `on 2026-09-30: no bid` (a value missing on the compared close) or
   `not listed on 2026-09-30`. Reasons are separated by `; ` and each is listed
   once. `missing` is empty when the row has every value.
-  `days_rolled_forward_from` and `published_market_date` are context, not
-  values, so they are empty without a reason when nothing was rolled forward
-  or recounted.
+  `days_rolled_forward_from`, `published_market_date` and
+  `contract_spot_time` are context, not values, so they are empty without a
+  reason when nothing was rolled forward or recounted, or the contract used
+  its market's spot.
 
 Prices and spot are in the market's `spot_unit` (TRY per USD, per EUR or per
 gram). Times are ISO 8601 with an offset, as the snapshot stores them.
@@ -516,8 +547,9 @@ gram). Times are ISO 8601 with an offset, as the snapshot stores them.
 | `snapshot_generated_at` | When the snapshot on screen was generated |
 | `days_rolled_forward_from` | The live snapshot's own `market_date` when its days left and yields were rolled forward to `market_date`; empty otherwise |
 | `published_market_date` | An archived close's published `market_date` when it was published counted from the next day and its days left and yields were recounted from its session, `market_date`; empty otherwise |
-| `spot`, `spot_unit` | Spot reference and its unit |
-| `spot_time`, `spot_source` | When the spot reference was taken, and its source |
+| `spot`, `spot_unit` | The spot the row's premium and yields divide by, and its unit: the contract's own `spot_at_trade` when it has one, else the market spot |
+| `spot_time`, `spot_source` | When the market spot reference was taken, and its source |
+| `contract_spot_time` | Start of the 15-minute spot bar that holds the contract's own last trade, when the row's `spot` is that bar's close; empty when it is the market spot |
 | `maturity_month` | Maturity month, `YYYY-MM`, as in `?maturity=` |
 | `label`, `symbol`, `code` | Contract label (`Oct 2026`), VİOP symbol and table code |
 | `maturity_date`, `days_left` | Maturity date and calendar days left from `market_date` |
@@ -534,7 +566,7 @@ gram). Times are ISO 8601 with an offset, as the snapshot stores them.
 | `compare_market_date` | With a comparison: the compared close's date |
 | `compare_last`, `compare_bid`, `compare_ask` | The same maturity's prices on the compared close, matched by maturity month |
 | `compare_last_trade_at`, `compare_stale` | Its last trade and stale flag on the compared close, by that close's own latest quote day |
-| `compare_spot`, `compare_premium_percent`, `compare_days_left` | Spot, premium and days left on the compared close |
+| `compare_spot`, `compare_premium_percent`, `compare_days_left` | Spot (that contract's own when it has one), premium and days left on the compared close |
 | `compare_yield_1d_percent`, `compare_yield_30d_percent`, `compare_yield_365d_percent` | Its yields on the compared close, from that close's own spot and days left |
 | `delta_price`, `delta_spot` | Change in last price and in spot, in `spot_unit` |
 | `delta_premium_pp` | Change in premium, in percentage points |

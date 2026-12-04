@@ -24,8 +24,10 @@ from scripts.update_data import (
     maturity_date,
     normalize_contract,
     parse_contract_symbol,
+    price_at_own_trades,
     projected_spot,
     short_expected_profit,
+    spot_terms,
     symbol_from_table_code,
 )
 from scripts.snapshot_schema import validate_snapshot
@@ -282,6 +284,155 @@ class SpotAlignmentTests(unittest.TestCase):
         self.assertEqual(spot["last"], 50.57)
         self.assertEqual(spot["open"], 50.44)  # Friday's open, not Saturday's bar
         self.assertEqual(spot["latest"]["updated_at"], "2026-11-21T00:30:00+03:00")
+
+
+class ContractSpotTests(unittest.TestCase):
+    """price_at_own_trades() prices a contract that traded well before its
+    market's spot against the bar that holds its own last trade."""
+
+    USD = bars([
+        ("2026-11-20 00:00", 50.40, 50.41, 50.39, 50.40),
+        ("2026-11-20 12:00", 50.40, 50.45, 50.38, 50.42),
+        ("2026-11-20 14:30", 50.42, 50.50, 50.41, 50.48),
+        ("2026-11-20 18:00", 50.48, 50.60, 50.44, 50.57),
+        ("2026-11-20 23:15", 50.57, 50.59, 50.30, 50.55),
+    ])
+    XAU = bars([
+        ("2026-11-20 00:00", 3600.0, 3610.0, 3590.0, 3605.0),
+        ("2026-11-20 12:00", 3605.0, 3615.0, 3600.0, 3611.0),
+        ("2026-11-20 18:00", 3611.0, 3620.0, 3550.0, 3558.0),
+    ])
+    # The market spot after align_spot: the bar that holds the 18:09 clock.
+    SPOT = {
+        "symbol": "USD/TRY",
+        "last": 50.57,
+        "updated_at": "2026-11-20T18:00:00+03:00",
+        "source": "TradingView intraday via borsapy FX",
+        "aligned_to": "2026-11-20T18:09:00+03:00",
+        "latest": {"last": 50.55, "updated_at": "2026-11-20T23:15:00+03:00"},
+    }
+    TODAY = date(2026, 11, 20)
+
+    def contract(self, symbol, last, traded_at, spot_last=50.57, market="USDTRY",
+                 trend_factor=None):
+        quote = {"last": last}
+        if traded_at:
+            quote["timestamp"] = at(traded_at)
+        return normalize_contract(
+            {"symbol": symbol}, quote, None, spot_last, self.TODAY, MARKETS[market],
+            trend_factor,
+        )
+
+    def price(self, contracts, spot=None, frames=None, market="USDTRY"):
+        with patch("builtins.print") as mock_print:
+            result = price_at_own_trades(
+                MARKETS[market],
+                contracts,
+                spot or self.SPOT,
+                {"USD": self.USD} if frames is None else frames,
+            )
+        self.printed = [call.args[0] for call in mock_print.call_args_list]
+        return result
+
+    def assert_priced_against(self, contract, spot_last):
+        expected = spot_terms(contract["last"], spot_last, contract["days_to_maturity"])
+        for key, value in expected.items():
+            self.assertAlmostEqual(contract[key], value, places=12, msg=key)
+
+    def test_an_earlier_trade_uses_the_bar_that_holds_it(self):
+        front = self.contract("USDTRYZ2026", 51.20, "2026-11-20T18:09")
+        back = self.contract("USDTRYF2027", 53.10, "2026-11-20T12:08", trend_factor=1.0005)
+        priced = self.price([front, back])
+
+        self.assertEqual(priced[0], front)  # the clock's own contract
+        self.assertNotIn("spot_at_trade", priced[0])
+        self.assertEqual(
+            priced[1]["spot_at_trade"],
+            {"last": 50.42, "updated_at": "2026-11-20T12:00:00+03:00"},
+        )
+        self.assert_priced_against(priced[1], 50.42)
+        self.assertNotAlmostEqual(
+            priced[1]["premium_percent"], back["premium_percent"], places=6
+        )
+        # The carry projection stays on the market spot.
+        self.assertEqual(
+            priced[1]["expected_spot_at_maturity"], back["expected_spot_at_maturity"]
+        )
+        self.assertEqual(
+            priced[1]["expected_short_profit_try"], back["expected_short_profit_try"]
+        )
+        self.assertEqual(self.printed, [])
+
+    def test_a_trade_within_one_bar_of_the_spot_keeps_the_market_spot(self):
+        front = self.contract("USDTRYZ2026", 51.20, "2026-11-20T18:09")
+        # 17:46 is 14 minutes before the 18:00 spot bar starts.
+        near = self.contract("USDTRYF2027", 53.10, "2026-11-20T17:46")
+        priced = self.price([front, near])
+        self.assertEqual(priced, [front, near])
+
+    def test_unknown_time_earlier_day_and_unpriced_keep_the_market_spot(self):
+        front = self.contract("USDTRYZ2026", 51.20, "2026-11-20T18:09")
+        untimed = self.contract("USDTRYF2027", 53.10, None)
+        earlier_day = self.contract("USDTRYG2027", 54.00, "2026-11-19T12:08")
+        unpriced = self.contract("USDTRYH2027", None, "2026-11-20T12:08")
+        contracts = [front, untimed, earlier_day, unpriced]
+        self.assertEqual(self.price(contracts), contracts)
+        self.assertEqual(self.printed, [])
+
+    def test_no_bar_holds_the_trade(self):
+        front = self.contract("USDTRYZ2026", 51.20, "2026-11-20T18:09")
+        # 10:00 falls in the gap between the 00:00 and 12:00 bars.
+        gap = self.contract("USDTRYF2027", 53.10, "2026-11-20T10:00")
+        self.assertEqual(self.price([front, gap]), [front, gap])
+        # Without a frame for the market at all, too.
+        self.assertEqual(self.price([front, gap], frames={}), [front, gap])
+
+    def test_a_failing_bar_read_keeps_the_market_spot(self):
+        front = self.contract("USDTRYZ2026", 51.20, "2026-11-20T18:09")
+        back = self.contract("USDTRYF2027", 53.10, "2026-11-20T12:08")
+        with patch.object(update_data, "spot_at", side_effect=RuntimeError("boom")):
+            priced = self.price([front, back])
+        self.assertEqual(priced, [front, back])
+        self.assertEqual(
+            self.printed,
+            ["Warning: USD/TRY spot could not be read at USDTRYF2027's last trade "
+             "2026-11-20T12:08:00+03:00: boom"],
+        )
+
+    def test_a_spot_without_a_time_changes_nothing(self):
+        back = self.contract("USDTRYF2027", 53.10, "2026-11-20T12:08")
+        spot = dict(self.SPOT, updated_at=None)
+        self.assertEqual(self.price([back], spot=spot), [back])
+
+    def test_gold_combines_both_legs_at_the_contract_s_trade(self):
+        spot_last = 3558.0 * 50.57 / TROY_OUNCE_GRAMS
+        spot = {
+            "symbol": "XAU/TRY",
+            "last": spot_last,
+            "updated_at": "2026-11-20T18:00:00+03:00",
+            "source": "Synthetic XAUUSD × USDTRY via borsapy FX",
+        }
+        front = self.contract("XAUTRYZ2026", 5900.0, "2026-11-20T18:05", spot_last, "XAUTRY")
+        back = self.contract("XAUTRYG2027", 6100.0, "2026-11-20T12:10", spot_last, "XAUTRY")
+        priced = self.price(
+            [front, back], spot=spot, frames={"USD": self.USD, "XAU": self.XAU},
+            market="XAUTRY",
+        )
+
+        own = 3611.0 * 50.42 / TROY_OUNCE_GRAMS
+        self.assertEqual(priced[0], front)
+        self.assertAlmostEqual(priced[1]["spot_at_trade"]["last"], own)
+        self.assertEqual(
+            priced[1]["spot_at_trade"]["updated_at"], "2026-11-20T12:00:00+03:00"
+        )
+        self.assert_priced_against(priced[1], own)
+
+    def test_priced_contracts_pass_the_schema(self):
+        snapshot = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        front = self.contract("USDTRYZ2026", 51.20, "2026-11-20T18:09")
+        back = self.contract("USDTRYF2027", 53.10, "2026-11-20T12:08")
+        snapshot["markets"]["USDTRY"]["contracts"] = self.price([front, back])
+        validate_snapshot(snapshot)
 
 
 class SpotTrendTests(unittest.TestCase):

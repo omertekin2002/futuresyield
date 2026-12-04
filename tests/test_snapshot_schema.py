@@ -50,6 +50,16 @@ class ValidSnapshotTests(unittest.TestCase):
         spot["latest"] = {"last": 50.53719, "updated_at": "2026-11-20T22:15:00+03:00"}
         validate_snapshot(snapshot)
 
+    def test_accepts_contract_priced_against_its_own_trade_s_spot(self):
+        snapshot = load(FIXTURE)
+        contract = snapshot["markets"]["USDTRY"]["contracts"][2]
+        self.assertNotIn("spot_at_trade", contract)  # optional, absent by default
+        contract["spot_at_trade"] = {
+            "last": 50.42,
+            "updated_at": "2026-11-20T12:00:00+03:00",
+        }
+        validate_snapshot(snapshot)
+
     def test_accepts_contract_on_maturity_day(self):
         snapshot = load(FIXTURE)
         snapshot["markets"]["EURTRY"]["contracts"][0]["days_to_maturity"] = 0
@@ -168,6 +178,28 @@ class InvalidSnapshotTests(unittest.TestCase):
         self.aligned()
         del self.usd["spot"]["aligned_to"]
         self.assert_rejected("markets.USDTRY.spot.aligned_to")
+
+    def test_spot_at_trade_needs_a_positive_last_and_a_time(self):
+        path = "markets.USDTRY.contracts[0].spot_at_trade"
+        cases = [
+            ({"updated_at": "2026-11-20T12:00:00+03:00"}, "last"),
+            ({"last": 0, "updated_at": "2026-11-20T12:00:00+03:00"}, "last"),
+            ({"last": -50.4, "updated_at": "2026-11-20T12:00:00+03:00"}, "last"),
+            ({"last": "50.4", "updated_at": "2026-11-20T12:00:00+03:00"}, "last"),
+            ({"last": float("nan"), "updated_at": "2026-11-20T12:00:00+03:00"}, "last"),
+            ({"last": 50.4, "updated_at": "2026-11-20T12:00:00"}, "updated_at"),
+            ({"last": 50.4, "updated_at": "12:00"}, "updated_at"),
+            ({"last": 50.4, "updated_at": None}, "updated_at"),
+            ({"last": 50.4}, "updated_at"),
+        ]
+        for spot, field in cases:
+            with self.subTest(spot=spot):
+                self.front["spot_at_trade"] = spot
+                self.assert_rejected(f"{path}.{field}")
+        for spot in (None, 50.4, [50.4, "2026-11-20T12:00:00+03:00"]):
+            with self.subTest(spot=spot):
+                self.front["spot_at_trade"] = spot
+                self.assert_rejected(path)
 
     def test_spot_trend_needs_a_positive_daily_factor(self):
         for trend in ({"daily_factor": None}, {"daily_factor": -1.0}, {}):

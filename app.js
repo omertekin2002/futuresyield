@@ -356,12 +356,31 @@ function formatPercent(value) {
   return hasNumber(value) ? `${percentFormat.format(value)}%` : "—";
 }
 
+// The spot a contract that last traded well before its market's spot was
+// priced against: the 15-minute bar that holds its own last trade, as the
+// updater recorded it in spot_at_trade. Null for a contract priced against
+// its market's spot, which includes every close archived before the rule.
+function ownSpot(contract) {
+  const own = contract?.spot_at_trade;
+  return own && hasNumber(own.last) && own.last > 0 && typeof own.updated_at === "string" &&
+    !Number.isNaN(Date.parse(own.updated_at))
+    ? own
+    : null;
+}
+
+// The spot rate a contract's premium and yields divide by: its own, or its
+// market's.
+function contractSpot(contract, market = state.data) {
+  return ownSpot(contract)?.last ?? market?.spot?.last;
+}
+
 // The gross daily factor a contract's yields compound: the snapshot's own, or
-// the updater's rule applied to its price, spot and days left.
+// the updater's rule applied to its price, spot and days left. A contract
+// with its own spot always divides by that, whatever market spot is passed.
 function yieldFactor(contract, spot = state.data?.spot?.last) {
   return hasNumber(contract.daily_yield_factor)
     ? contract.daily_yield_factor
-    : dailyYieldFactor(contract.last, spot, contract.days_to_maturity);
+    : dailyYieldFactor(contract.last, ownSpot(contract)?.last ?? spot, contract.days_to_maturity);
 }
 
 function yieldValue(contract, period = state.yieldPeriod, spot = state.data?.spot?.last) {
@@ -627,7 +646,9 @@ function recountSnapshot(snapshot, day) {
     market.contracts = market.contracts
       .map((contract) => {
         const days = daysUntil(day, contract.maturity_date);
-        const factor = dailyYieldFactor(contract.last, spot, days);
+        // A contract priced against its own trade's spot keeps that spot; the
+        // carry projection below stays on the market's.
+        const factor = dailyYieldFactor(contract.last, contractSpot(contract, market), days);
         const expectedSpot = hasNumber(market.contract_size)
           ? projectedSpot(spot, trendFactor, days)
           : null;
@@ -1233,7 +1254,9 @@ function spotLateTagNode(lag) {
 // A History row's spot lag: spotLag for a close where the contract has a
 // price, so its premium and yield rest on that spot, else null.
 function historySpotLag(row) {
-  return row.state === "listed" && hasNumber(row.contract?.last) ? spotLag(row.market) : null;
+  return row.state === "listed" && hasNumber(row.contract?.last) && !ownSpot(row.contract)
+    ? spotLag(row.market)
+    : null;
 }
 
 // The History note's sentence on spot timing, or "" unless the rows with a
@@ -1244,7 +1267,7 @@ function historySpotTimingNote(rows) {
   const kinds = new Set(
     rows
       .filter((row) => row.state === "listed" && hasNumber(row.contract?.last))
-      .map((row) => spotTiming(row.market).kind),
+      .map((row) => contractSpotTiming(row.contract, row.market).kind),
   );
   kinds.delete("unknown");
   if (!kinds.has("after") || kinds.size < 2) return "";
@@ -1305,6 +1328,41 @@ function spotTimingDiffers(now, then) {
   return Math.abs(now.minutes - then.minutes) * 60000 > SPOT_BAR_MS;
 }
 
+// A contract's last trade time, or NaN without one.
+function contractTradeTime(contract) {
+  return typeof contract?.updated_at === "string" ? Date.parse(contract.updated_at) : NaN;
+}
+
+// "Spot 66.10 from the 12:00 TRT bar, matched to this contract's last trade
+// at 12:08 (the market spot in the header, 66.25, is from 18:00).", or "" for
+// a contract priced against its market's spot.
+function ownSpotNote(contract, market) {
+  const own = ownSpot(contract);
+  if (!own) return "";
+  const barTime = Date.parse(own.updated_at);
+  const trade = contractTradeTime(contract);
+  const marketTime = typeof market?.spot?.updated_at === "string"
+    ? Date.parse(market.spot.updated_at)
+    : NaN;
+  return `Spot ${formatPrice(own.last)} from the ${tradeTimeFormat.format(barTime)} TRT bar` +
+    (Number.isNaN(trade)
+      ? ", matched to this contract's last trade"
+      : `, matched to this contract's last trade at ${clockBeside(trade, barTime)}`) +
+    ` (the market spot in the header, ${formatPrice(market?.spot?.last)}, is from ` +
+    (Number.isNaN(marketTime) ? "another time" : clockBeside(marketTime, barTime)) + ").";
+}
+
+// How the spot a contract was priced against was timed: matched to the
+// contract's own last trade when it has its own spot, else its market's.
+function contractSpotTiming(contract, market) {
+  const own = ownSpot(contract);
+  if (!own) return spotTiming(market);
+  const clock = contractTradeTime(contract);
+  return Number.isNaN(clock)
+    ? { kind: "unknown" }
+    : { kind: "matched", spotTime: Date.parse(own.updated_at), clock };
+}
+
 // Why a contract has no daily factor, and so no yield.
 function noYieldReason(contract, spot) {
   if (!hasNumber(contract.last)) return "No yield: the contract has no last price.";
@@ -1326,7 +1384,11 @@ function renderInspector(contract) {
     return;
   }
   const data = state.data;
-  const spot = data.spot.last;
+  // Premium and yields divide by the contract's own spot when it has one; the
+  // carry projection always starts from the market's.
+  const marketSpot = data.spot.last;
+  const own = ownSpot(contract);
+  const spot = contractSpot(contract, data);
   const days = contract.days_to_maturity;
   const price = formatPrice(contract.last);
   const trade = lastTrades(data.contracts, state.snapshot.generated_at).get(contract);
@@ -1368,14 +1430,25 @@ function renderInspector(contract) {
   const spotTime = formatSpotTime(data.spot);
   const synthetic = /^synthetic/i.test(data.spot.source ?? "");
   const aligned = spotAlignment(data.spot);
-  const lag = spotLag(data);
+  const lag = own ? null : spotLag(data);
+  const ownTrade = own ? contractTradeTime(contract) : NaN;
   fillInspectorList(elements.inspectorSpot, [
-    { key: "spot", term: "Spot", value: formatPrice(spot), detail: data.spot_unit },
+    {
+      key: "spot",
+      term: "Spot",
+      value: formatPrice(spot),
+      detail: own ? `${data.spot_unit}. ${ownSpotNote(contract, data)}` : data.spot_unit,
+    },
     {
       key: "spot-time",
       term: "Spot time",
-      value: spotTime,
-      detail: aligned
+      value: own ? formatSpotTime(own) : spotTime,
+      detail: own
+        ? Number.isNaN(ownTrade)
+          ? undefined
+          : `Matched to this contract's last trade at ` +
+            `${clockBeside(ownTrade, Date.parse(own.updated_at))} TRT`
+        : aligned
         ? `Matched to the futures' last trade at ${clockBeside(aligned.alignedTo, aligned.spotTime)} TRT`
         : lag
           ? `${formatMinutes(lag.minutes)} after the futures' last trade at ` +
@@ -1483,7 +1556,7 @@ function renderInspector(contract) {
       term: "Expected spot at maturity",
       value: formatPrice(expectedSpot),
       detail: hasNumber(expectedSpot) && hasNumber(trendFactor)
-        ? `${formatPrice(spot)} × ${formatFactor(trendFactor)}^${days}`
+        ? `${formatPrice(marketSpot)} × ${formatFactor(trendFactor)}^${days}`
         : noProjection,
     },
     {
@@ -1503,7 +1576,7 @@ function renderInspector(contract) {
 // One side of the comparison: a contract's inputs and the in-chart yield, as
 // its own snapshot gives them. Nothing missing is filled in.
 function comparisonSide(contract, market, generatedAt) {
-  const spot = market.spot?.last;
+  const spot = contractSpot(contract, market);
   return {
     contract,
     spot,
@@ -1697,8 +1770,8 @@ function renderInspectorComparison(contract) {
     {
       key: "spot-time",
       term: "Spot time",
-      current: { value: formatSpotTime(data.spot) },
-      compared: { value: formatSpotTime(market.spot) },
+      current: { value: formatSpotTime(ownSpot(contract) ?? data.spot) },
+      compared: { value: formatSpotTime(ownSpot(compared) ?? market.spot) },
     },
     {
       key: "premium",
@@ -1728,8 +1801,8 @@ function renderInspectorComparison(contract) {
 
   // When the two spots were taken differently against their futures' last
   // trade, say so: the values above stay as each close stored them.
-  const nowTiming = spotTiming(data);
-  const thenTiming = spotTiming(market);
+  const nowTiming = contractSpotTiming(contract, data);
+  const thenTiming = contractSpotTiming(compared, market);
   if (spotTimingDiffers(nowTiming, thenTiming)) {
     spotNote.hidden = false;
     spotNote.textContent =
@@ -2605,6 +2678,13 @@ function boardCsvColumns(data, { carry, compareDate, compareMarket }) {
     side("spot"),
     { name: "spot_unit", value: () => data.spot_unit },
     { name: "spot_time", value: () => isoTime(data.spot.updated_at), gap: () => "no spot time" },
+    // Set only when the contract was priced against the spot bar of its own
+    // last trade; the spot column is then that bar's close.
+    {
+      name: "contract_spot_time",
+      value: (row) => isoTime(ownSpot(row.now.contract)?.updated_at),
+      context: true,
+    },
     // Set only when the spot was matched to the futures' last trade.
     { name: "spot_aligned_to", value: () => spotAlignmentField("aligned_to"), context: true },
     // Set only when the spot was taken more than 15 minutes after the futures'
@@ -2724,9 +2804,13 @@ function boardCsv() {
       maturityKey(candidate) === maturityKey(contract)
     );
     const row = {
-      now: { contract, spot: data.spot.last, trade: trades.get(contract) },
+      now: { contract, spot: contractSpot(contract, data), trade: trades.get(contract) },
       then: compared
-        ? { contract: compared, spot: compareMarket.spot?.last, trade: compareTrades.get(compared) }
+        ? {
+          contract: compared,
+          spot: contractSpot(compared, compareMarket),
+          trade: compareTrades.get(compared),
+        }
         : null,
     };
     const values = columns.map((column) => {

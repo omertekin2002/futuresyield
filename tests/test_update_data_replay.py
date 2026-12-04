@@ -314,6 +314,10 @@ class HappyPathTests(ReplayTestCase):
             spot = snapshot["markets"][market]["spot"]["last"]
             for item in snapshot["markets"][market]["contracts"]:
                 with self.subTest(symbol=item["symbol"]):
+                    # No recorded trade sits more than a bar before its
+                    # market's spot inside a recorded bar (EURTRYG2027's
+                    # 14:54 has none), so every contract uses its market's.
+                    self.assertNotIn("spot_at_trade", item)
                     days = item["days_to_maturity"]
                     self.assertAlmostEqual(
                         item["premium_percent"], (item["last"] / spot - 1) * 100
@@ -554,6 +558,85 @@ class SpotAlignmentTests(ReplayTestCase):
         usd = snapshot["markets"]["USDTRY"]["spot"]
         self.assertEqual(usd["source"], "borsapy FX current fallback")
         self.assertNotIn("aligned_to", usd)
+
+
+class ContractSpotTests(ReplayTestCase):
+    """A contract that last traded well before its market's spot is priced
+    against the bar that holds its own trade."""
+
+    def move_trade(self, symbol: str, moment: datetime) -> None:
+        """Derived: one contract's recorded trade time moved to ``moment``."""
+        self.replay.quotes[symbol]["timestamp"] = moment.timestamp()
+
+    def assert_priced_against(self, item: dict, spot: float) -> None:
+        days = item["days_to_maturity"]
+        premium = (item["last"] / spot - 1) * 100
+        factor = (item["last"] / spot) ** (1 / days)
+        self.assertAlmostEqual(item["premium_percent"], premium)
+        self.assertAlmostEqual(item["annualized_premium_percent"], premium * 365 / days)
+        self.assertAlmostEqual(item["daily_yield_factor"], factor)
+        self.assertAlmostEqual(item["daily_yield_percent"], (factor - 1) * 100)
+        self.assertAlmostEqual(item["monthly_yield_percent"], (factor**30 - 1) * 100)
+        self.assertAlmostEqual(
+            item["annualized_yield_percent"], (factor**365 - 1) * 100, places=5
+        )
+
+    def test_usdtry_back_month_uses_the_bar_of_its_own_trade(self):
+        """Derived: USDTRYU2027 last traded at 00:20, in the recorded 00:15 bar."""
+        self.move_trade("USDTRYU2027", datetime(2026, 11, 20, 0, 20, tzinfo=ISTANBUL))
+        snapshot = self.build()
+        market = snapshot["markets"]["USDTRY"]
+        item = self.contract(snapshot, "USDTRY", "USDTRYU2027")
+
+        self.assertEqual(
+            item["spot_at_trade"],
+            {"last": 50.44435, "updated_at": "2026-11-20T00:15:00+03:00"},
+        )
+        self.assert_priced_against(item, 50.44435)
+        # The market spot, its alignment and the carry projection don't move.
+        self.assertEqual(market["spot"]["last"], 50.57642)
+        self.assertEqual(market["spot"]["aligned_to"], "2026-11-20T18:09:00+03:00")
+        trend = market["spot_trend"]["daily_factor"]
+        self.assertAlmostEqual(
+            item["expected_spot_at_maturity"],
+            50.57642 * trend ** item["days_to_maturity"],
+        )
+        others = [c for c in market["contracts"] if c["symbol"] != "USDTRYU2027"]
+        self.assertFalse(any("spot_at_trade" in c for c in others))
+
+    def test_xautry_combines_both_legs_at_the_contract_s_trade(self):
+        """Derived: XAUTRYJ2027 last traded at 00:40, in both 00:30 bars."""
+        self.move_trade("XAUTRYJ2027", datetime(2026, 11, 20, 0, 40, tzinfo=ISTANBUL))
+        snapshot = self.build()
+        item = self.contract(snapshot, "XAUTRY", "XAUTRYJ2027")
+
+        own = 3625.845 * 50.43181 / TROY_OUNCE_GRAMS
+        self.assertAlmostEqual(item["spot_at_trade"]["last"], own)
+        self.assertEqual(item["spot_at_trade"]["updated_at"], "2026-11-20T00:30:00+03:00")
+        self.assert_priced_against(item, own)
+        self.assertNotIn(
+            "spot_at_trade", self.contract(snapshot, "XAUTRY", "XAUTRYZ2026")
+        )
+
+    def test_an_earlier_day_trade_keeps_the_market_spot(self):
+        """Derived: USDTRYU2027 last traded on 19 Nov at 23:50, which a recorded
+        bar holds; it is stale, so it keeps the market spot."""
+        self.move_trade("USDTRYU2027", datetime(2026, 11, 19, 23, 50, tzinfo=ISTANBUL))
+        snapshot = self.build()
+        item = self.contract(snapshot, "USDTRY", "USDTRYU2027")
+
+        self.assertNotIn("spot_at_trade", item)
+        self.assert_priced_against(item, snapshot["markets"]["USDTRY"]["spot"]["last"])
+
+    def test_a_trade_no_bar_holds_keeps_the_market_spot(self):
+        """EURTRYG2027's recorded 14:54 trade is 36 minutes before the 15:30
+        spot bar, and no recorded bar holds it."""
+        snapshot = self.build()
+        item = self.contract(snapshot, "EURTRY", "EURTRYG2027")
+
+        self.assertEqual(item["updated_at"], "2026-11-20T14:54:00+03:00")
+        self.assertNotIn("spot_at_trade", item)
+        self.assert_priced_against(item, snapshot["markets"]["EURTRY"]["spot"]["last"])
 
 
 class QuirkTests(ReplayTestCase):
