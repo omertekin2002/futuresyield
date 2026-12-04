@@ -344,7 +344,12 @@ end-of-day snapshot per VİOP trading day on a separate `data-history` branch.
   matches its files, or if anything else is in the directory. The smoke test
   then opens every archived close in a headless browser when
   `VADE_ARCHIVE_DIR` points at that directory. A change that would strand
-  archived closes fails CI instead of the live site.
+  archived closes fails CI instead of the live site. The scheduled 00:50 TRT
+  run adds `--expect-latest`, which also fails when the newest close is older
+  than the latest trading day due by 00:30 TRT the next calendar day (holidays
+  and weekends come from the VİOP calendar), so a missed capture turns CI red
+  the same night. Earlier trading days with no close are listed on a `note:`
+  line without failing the run. `--now <ISO datetime>` checks at another time.
 - **Size.** About 27 KB per trading day, roughly 7 MB a year.
 
 ### Browsing past closes

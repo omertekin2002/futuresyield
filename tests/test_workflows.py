@@ -10,7 +10,8 @@ file, saved before the tests run, and the archive and the Pages build use it
 when it is there. Every job that builds the site installs holidays first, for
 the VİOP calendar build_site.sh writes.
 CI runs on every push, main included, and once a weekday after the end-of-day
-archive, and never gets a write scope. actionlint (run in CI's static job)
+archive, and never gets a write scope. Only that scheduled run passes
+--expect-latest to the archive audit. actionlint (run in CI's static job)
 checks the syntax; this checks the design.
 
 The repo's dependencies don't include a YAML parser, so the workflows are read
@@ -385,6 +386,42 @@ class CITriggerTests(unittest.TestCase):
         for name, job in CI.jobs.items():
             with self.subTest(job=name):
                 self.assertNotIn("permissions", job.keys)
+
+
+class ArchiveAuditTests(unittest.TestCase):
+    """Only the scheduled run fails on a missing latest close, so an archive
+    outage turns the nightly run red without blocking unrelated pushes."""
+
+    def audit_step(self):
+        steps = [step for step in CI.jobs["archive"].steps
+                 if "python -m scripts.audit_history" in step]
+        self.assertEqual(len(steps), 1, "one audit step")
+        return steps[0]
+
+    def test_expect_latest_only_on_schedule(self):
+        step = self.audit_step()
+        self.assertIn("EXPECT_LATEST: ${{ github.event_name == 'schedule' }}", step)
+        lines = [line.strip() for line in code(step).splitlines()
+                 if "--expect-latest" in line]
+        self.assertEqual(lines, [
+            'if [[ "$EXPECT_LATEST" == true ]]; then args+=(--expect-latest); fi',
+        ])
+        self.assertIn('python -m scripts.audit_history "${args[@]}"', step)
+        self.assertEqual(code(step).count("EXPECT_LATEST"), 2)
+
+    def test_no_other_job_expects_the_latest_close(self):
+        for workflow, expected in ((PAGES, set()), (CI, {"archive"})):
+            self.assertEqual(
+                {name for name, job in workflow.jobs.items()
+                 if "--expect-latest" in code(job.text)},
+                expected,
+            )
+
+    def test_audit_reads_the_fetched_history(self):
+        step = self.audit_step()
+        self.assertIn("if: steps.archive.outputs.dir != ''", step)
+        self.assertIn("HISTORY_DIR: ${{ steps.archive.outputs.dir }}", step)
+        self.assertIn('args=("$HISTORY_DIR")', step)
 
 
 class PagesGraphTests(unittest.TestCase):
