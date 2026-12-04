@@ -139,7 +139,8 @@ STALE_CHARTS = (
 # loaded comparison. "missing" always comes last.
 CSV_COLUMNS = [
     "market", "view", "market_date", "snapshot_generated_at", "days_rolled_forward_from",
-    "published_market_date", "spot", "spot_unit", "spot_time", "spot_aligned_to",
+    "published_market_date", "spot", "spot_unit", "spot_time", "contract_spot_time",
+    "spot_aligned_to",
     "spot_after_futures_minutes", "latest_spot", "latest_spot_time", "spot_source",
     "maturity_month", "label", "symbol", "code", "maturity_date", "days_left",
     "last", "change_percent", "bid", "ask", "volume", "last_trade_at", "stale",
@@ -162,8 +163,9 @@ CSV_YIELDS = (
 )
 # Columns that are never a missing value: context, and the reasons themselves.
 CSV_CONTEXT_COLUMNS = (
-    "days_rolled_forward_from", "published_market_date", "spot_aligned_to",
-    "spot_after_futures_minutes", "latest_spot", "latest_spot_time", "missing",
+    "days_rolled_forward_from", "published_market_date", "contract_spot_time",
+    "spot_aligned_to", "spot_after_futures_minutes", "latest_spot", "latest_spot_time",
+    "missing",
 )
 # Printing. The content width of an A4 portrait page with the stylesheet's
 # 15 mm margins (210 mm - 30 mm, at 96 px per inch), and of US Letter's.
@@ -2675,6 +2677,150 @@ class DashboardSmokeTests(unittest.TestCase):
             )
             self.assertNotIn("latest", row["missing"])
             self.assertNotIn("aligned", row["missing"])
+
+    # Jun 2027 last traded at 12:07, almost two hours before the fixture's 14:00
+    # spot, so the updater priced it against the 12:00 bar's spot instead.
+    OWN_SPOT_SYMBOL = "USDTRYM2027"
+    OWN_SPOT = {"last": 49.1012, "updated_at": "2026-10-07T12:00:00+03:00"}
+
+    def own_spot_snapshot(self):
+        """The fixture with Jun 2027 priced against its own trade's spot bar, as
+        update_data.price_at_own_trades writes it; every other value is as stored."""
+        snapshot = copy.deepcopy(self.snapshot)
+        contract = next(
+            c for c in snapshot["markets"]["USDTRY"]["contracts"]
+            if c["symbol"] == self.OWN_SPOT_SYMBOL
+        )
+        own, days = self.OWN_SPOT["last"], contract["days_to_maturity"]
+        premium = (contract["last"] / own - 1) * 100
+        factor = (contract["last"] / own) ** (1 / days)
+        contract.update({
+            "premium_percent": premium,
+            "annualized_premium_percent": premium * 365 / days,
+            "daily_yield_factor": factor,
+            "daily_yield_percent": (factor - 1) * 100,
+            "monthly_yield_percent": (factor ** 30 - 1) * 100,
+            "annualized_yield_percent": (factor ** 365 - 1) * 100,
+            "spot_at_trade": dict(self.OWN_SPOT),
+        })
+        return snapshot
+
+    def test_contract_priced_against_its_own_trade_s_spot_says_so(self):
+        snapshot = self.own_spot_snapshot()
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+        market = snapshot["markets"]["USDTRY"]
+        market_spot = market["spot"]["last"]
+        contract = next(c for c in market["contracts"] if c["symbol"] == self.OWN_SPOT_SYMBOL)
+        days = contract["days_to_maturity"]
+
+        # The header keeps the market spot.
+        expect(self.page.locator("#spot-value")).to_have_text(f"{market_spot:,.4f}")
+
+        self.select_button("Jun 2027").click()
+        self.assert_selected("Jun 2027")
+        # Premium and yields use the contract's own spot; the carry projection
+        # still starts from the market's.
+        own_values, own_details = self.expected_inspector(contract, self.OWN_SPOT["last"], days)
+        carry_values, carry_details = self.expected_inspector(
+            contract, market_spot, days, market["spot_trend"], market["contract_size"],
+        )
+        self.assertEqual(own_values["spot"], "49.1012")
+        self.assert_inspector(
+            {**carry_values, **own_values, "spot-time": "07 Oct, 12:00 TRT"},
+            {
+                **carry_details,
+                **own_details,
+                "spot": "TRY per USD. Spot 49.1012 from the 12:00 TRT bar, matched to this "
+                        "contract's last trade at 12:07 (the market spot in the header, "
+                        "49.1949, is from 14:00).",
+                "spot-time": "Matched to this contract's last trade at 12:07 TRT",
+            },
+        )
+        rows = self.inspector()
+        index = [c["symbol"] for c in market["contracts"]].index(self.OWN_SPOT_SYMBOL)
+        board = self.page.locator("#contract-rows > tr").nth(index)
+        self.assertEqual(
+            rows["premium"]["value"], board.locator('td[data-label="vs. spot"]').inner_text().strip()
+        )
+        self.assertEqual(
+            rows["yield-daily"]["value"],
+            board.locator('td[data-label="Daily yield · 1D"]').inner_text().strip(),
+        )
+
+        # Another maturity keeps the market spot and says nothing more.
+        self.select_button("Oct 2026").click()
+        self.assert_selected("Oct 2026")
+        rows = self.inspector()
+        self.assertEqual(rows["spot"]["value"], f"{market_spot:,.4f}")
+        self.assertEqual(rows["spot"]["detail"], "TRY per USD")
+        self.assertEqual(rows["spot-time"]["value"], "07 Oct, 14:00 TRT")
+
+        # The CSV's spot is each contract's own, and contract_spot_time says
+        # which contracts have one.
+        _, raw, table = self.download_csv()
+        self.assert_csv_format(raw, table)
+        self.assertEqual(table[0][: len(CSV_COLUMNS)], CSV_COLUMNS)
+        csv_rows = self.csv_rows(table)
+        self.assert_missing_is_explained(csv_rows)
+        for row in csv_rows:
+            with self.subTest(symbol=row["symbol"]):
+                self.assertEqual(row["spot_time"], "2026-10-07T14:00:00+03:00")
+                if row["symbol"] == self.OWN_SPOT_SYMBOL:
+                    self.assertEqual(float(row["spot"]), self.OWN_SPOT["last"])
+                    self.assertEqual(row["contract_spot_time"], self.OWN_SPOT["updated_at"])
+                    self.assertEqual(float(row["premium_percent"]), contract["premium_percent"])
+                    self.assertEqual(
+                        float(row["yield_365d_percent"]), contract["annualized_yield_percent"]
+                    )
+                else:
+                    self.assertEqual(float(row["spot"]), market_spot)
+                    self.assertEqual(row["contract_spot_time"], "")
+                self.assertNotIn("contract_spot", row["missing"])
+
+        # The comparison shows each side's own spot and its time.
+        compared = "2026-10-06"
+        self.select_button("Jun 2027").click()
+        self.assert_selected("Jun 2027")
+        self.choose_compare(compared)
+        comparison = self.comparison()
+        self.assertEqual(comparison["spot"]["current"]["value"], "49.1012")
+        self.assertEqual(comparison["spot-time"]["current"]["value"], "07 Oct, 12:00 TRT")
+        past = self.history[compared]["markets"]["USDTRY"]
+        self.assertEqual(
+            comparison["spot"]["compared"]["value"], f"{past['spot']['last']:,.4f}"
+        )
+        self.assertEqual(
+            comparison["spot"]["change"],
+            f"{self.OWN_SPOT['last'] - past['spot']['last']:+,.4f} TRY per USD",
+        )
+
+        if Axe is not None:
+            self.assert_accessible("a contract priced against its own trade's spot")
+
+    def test_rolling_forward_keeps_a_contract_s_own_spot(self):
+        snapshot = self.own_spot_snapshot()
+        self.reopen_at(NEXT_DAY_TIME)
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+        self.assert_note("08 Oct 2026")
+        self.select_button("Jun 2027").click()
+        self.assert_selected("Jun 2027")
+        market = snapshot["markets"]["USDTRY"]
+        contract = next(c for c in market["contracts"] if c["symbol"] == self.OWN_SPOT_SYMBOL)
+        days = contract["days_to_maturity"] - 1
+        own_values, own_details = self.expected_inspector(contract, self.OWN_SPOT["last"], days)
+        carry_values, carry_details = self.expected_inspector(
+            contract, market["spot"]["last"], days, market["spot_trend"], market["contract_size"],
+        )
+        self.assert_inspector(
+            {**carry_values, **own_values},
+            {
+                **{key: value for key, value in carry_details.items() if key != "spot"},
+                **{key: value for key, value in own_details.items() if key != "spot"},
+                "days": "Calendar days from 08 Oct 2026, adjusted",
+            },
+        )
 
     def late_spot_close(self, day, spot_time="23:15", trade_time="18:09", key="USDTRY"):
         """day's close shaped like one archived before #97: the futures last
