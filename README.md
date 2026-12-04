@@ -356,16 +356,33 @@ dashboard (spot, curves, yields, carry and the contract board) from that day's
 snapshot, for every market.
 
 - **Coverage.** Beside the menus, a line says how deep the archive is, for
-  example "19 closes since 26 Oct 2026 · 1 weekday not captured". It counts
-  the closes the history index lists and the weekdays strictly between the
-  earliest and latest of them that have no close; weekdays after the latest
-  close are not counted, since a day is archived only after 23:15. The
-  "not captured" part opens a list of those days, oldest first, such as
-  "Thu 29 Oct 2026: no capture". Each may have been a public holiday or a
-  missed capture; the page never says which, and never fills one in. Escape,
-  a click elsewhere or leaving the list closes it. With
-  none missing the line says "no weekday missing". It reads only the index
-  already loaded, updates when a re-read changes it, and hides with the menu.
+  example "27 closes since 26 Oct 2026 · 2 trading days not captured". It
+  looks at the weekdays strictly between the earliest and latest close the
+  history index lists that have no close; weekdays after the latest close are
+  not counted, since a day is archived only after 23:15. The VİOP calendar
+  (see **Market calendar** below) splits them: only trading days, when VİOP
+  held a session, count as not captured, and market holidays are listed
+  apart. The "not captured" part opens a list, oldest first within each
+  kind: the missed trading days, such as "Wed 02 Dec 2026: no capture", then
+  the holidays, such as "Thu 29 Oct 2026: market holiday (Republic Day)".
+  With no trading day missing the line says "no trading day missing", and
+  opens the holidays as "no trading day missing (1 market holiday)" when
+  there are any. Gaps are never filled in. Escape, a click elsewhere or
+  leaving the list closes it. It reads only the index and calendar already
+  loaded, updates when a re-read changes them, and hides with the menu.
+- **Market calendar.** `scripts/build_calendar.py`, run by
+  `scripts/build_site.sh`, writes `_site/data/calendar.json`: every weekday
+  VİOP held no session (a Türkiye public holiday) with its English name, from
+  the year of the earliest archived close through next year. It takes the
+  dates from `scripts/market_calendar.py`, the calendar the updater dates
+  maturities and sessions with (the pinned `holidays` package,
+  `observed=False`), so the page and the updater can't disagree. Half days
+  held a session, so they are trading days, and a missing one is a missed
+  capture. The page loads the file with the history index, and again with a
+  later read of the index while it has never loaded. Until it loads, or for
+  a day outside the years it covers, every gap keeps saying it may have been
+  a public holiday or a missed capture ("1 weekday not captured", "no
+  weekday missing"): the page never guesses.
 - **Unmistakable.** A "Past close" banner and a "Historical · close of …"
   status replace the live freshness state. The one-minute poll never replaces a
   past close; **Back to live**, **Refresh**, or choosing **Live** returns to live
@@ -651,8 +668,9 @@ while the lock is unchanged. The cache key covers the runner OS, the Python
 version and the hashes of `requirements.txt`, `requirements-borsapy.txt` and
 `constraints.txt`. On a miss the job downloads the wheels from PyPI with the
 same constraints (about 140 MB) and saves them at once, before the tests run.
-The `archive` job installs `holidays` from the same wheelhouse when it is
-cached, and from PyPI otherwise. CI keeps installing from PyPI.
+The `archive` and `build` jobs install `holidays` (the archive to date
+closes, the build for the market calendar) from the same wheelhouse when it
+is cached, and from PyPI otherwise. CI keeps installing from PyPI.
 
 **Why borsapy is installed with `--no-deps`.** borsapy 0.10.2 (and 0.11.0)
 requires `tradingview-screener`, which was removed from PyPI and GitHub, so a
@@ -852,10 +870,15 @@ unusual point can be checked without reading across the board:
     interpolated: **Not listed on this close** (the contract wasn't listed
     yet, or no longer); **Listed, no price** (listed with no last price, so
     the premium and yield cells are empty); **Could not be loaded** with the
-    reason, while the other closes still render; and **No archived close for
-    N weekdays (a holiday or a missed capture)** between two closes that
-    have weekdays between them. The archive doesn't say which of the two a
-    gap is, so the table doesn't either, and gaps are never backfilled.
+    reason, while the other closes still render; and a gap row between two
+    closes that have weekdays between them, saying what they were by the
+    market calendar: **No session on 1 weekday (Republic Day)** for market
+    holidays, **No archived close for 2 trading days (missed capture)** for
+    trading days with no close, or both, as in "No session on 1 weekday
+    (Democracy and National Unity Day); no archived close for 42 trading days
+    (missed capture)". Until the calendar loads it says **No archived close
+    for N weekdays (a holiday or a missed capture)**. Gaps are never
+    backfilled.
   - **Retry.** While any close on screen could not be loaded, a **Retry**
     button beside the coverage line names how many, such as "Retry 1 close".
     It fetches only those closes again, a few at a time, and never the ones
@@ -878,7 +901,8 @@ unusual point can be checked without reading across the board:
     loaded, so it fetches nothing. Its x axis is calendar time, so missing
     closes keep their width. The line breaks at every close that is not
     listed, listed with no price or could not be loaded (each marked with a
-    cross), and at weekdays with no archived close (hatched along the axis).
+    cross), and at weekdays with no archived close (hatched along the axis,
+    each band titled like the table's gap row).
     Nothing is interpolated across a break. Stale points are hollow, and the
     day on screen is ringed in yellow and labelled **Live** or **On screen**.
     Every other point is a link with the same URL as that close's table
@@ -908,8 +932,9 @@ or a new close that breaks the page fails CI the same day. It never deploys. It 
 offline on Python 3.10 and 3.12, checks `app.js` syntax with `node --check`,
 checks that `data/market.json` parses, validates it and
 `tests/fixtures/market.json` with `scripts/snapshot_schema.py`, and assembles
-the site with `scripts/build_site.sh`, which fails if any file the site needs
-is missing, and lints both workflows with a pinned, checksum-verified
+the site with `scripts/build_site.sh` (after installing `holidays` for the
+market calendar), which fails if any file the site needs is missing or
+`holidays` can't be imported, and lints both workflows with a pinned, checksum-verified
 `actionlint` release. `tests/test_workflows.py` checks the workflows' design:
 every job has a timeout, `archive` doesn't wait on the Pages build, write
 permissions stay per job, every action is on its Node 24 major, and every
@@ -917,7 +942,8 @@ permissions stay per job, every action is on its Node 24 major, and every
 `pip install` passes `--constraint constraints.txt`, the refresh installs only
 from its cached wheelhouse, saved before the tests run, and CI keeps running on
 pushes to `main` and on its weekday schedule with no write permission.
-A separate `smoke` job installs `requirements-dev.txt` and Chromium and runs
+A separate `smoke` job installs `requirements-dev.txt` (which pins `holidays`
+too, since the smoke test builds the site) and Chromium and runs
 `python -m unittest tests/e2e/test_dashboard_smoke.py -v`, including the
 accessibility audit.
 
