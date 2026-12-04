@@ -117,7 +117,9 @@ days to maturity, a `status` that matches `last`, sorted contracts without
 duplicate symbols, and at least one priced contract per market. A contract's
 `updated_at` is the time of its last trade, as an ISO timestamp with an offset,
 or null when the quote carried no time; the updater never fills in the
-snapshot time. A spot matched to the futures' last trade (below) carries
+snapshot time. TradingView sends that time a moment after the price, so the
+updater waits up to 2 seconds per stream connection for the quotes still
+missing it, and a time TradingView never sends stays unknown. A spot matched to the futures' last trade (below) carries
 `aligned_to`, an ISO timestamp, and `latest`, a positive `last` with an ISO
 `updated_at`; both are optional but come together, so earlier closes still
 validate. The strings
@@ -593,6 +595,7 @@ Python 3.10 or newer is required (the workflow uses Python 3.12).
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt -c constraints.txt
+python -m pip install --no-deps -r requirements-borsapy.txt -c constraints.txt
 python -m unittest discover -s tests -v
 python scripts/update_data.py
 python -m http.server 8000
@@ -600,16 +603,41 @@ python -m http.server 8000
 
 Then open <http://localhost:8000>.
 
-**Pinned dependencies.** `requirements.txt` and `requirements-dev.txt` pin the
-direct dependencies. `constraints.txt` pins everything they pull in as well,
+**Pinned dependencies.** `requirements.txt`, `requirements-borsapy.txt` and
+`requirements-dev.txt` name the direct dependencies. `constraints.txt` pins
+everything they pull in as well,
 for Python 3.10 and newer, with environment markers where versions differ
 (numpy and pandas do). Every `pip install` in the Pages and CI workflows passes
 `--constraint constraints.txt`, so a new upstream release can't change the
 hourly refresh without a commit here; `tests/test_workflows.py` fails if an
 install leaves it out.
 
-**Updating dependencies.** Edit the pin in `requirements.txt` (or
-`requirements-dev.txt`), then regenerate the constraints with
+**The refresh doesn't need PyPI.** The Pages workflow's `refresh` job installs
+only from a wheelhouse kept in the Actions cache, with `--no-index`, so a
+package PyPI stops serving, or a PyPI outage, can't stop the hourly refresh
+while the lock is unchanged. The cache key covers the runner OS, the Python
+version and the hashes of `requirements.txt`, `requirements-borsapy.txt` and
+`constraints.txt`. On a miss the job downloads the wheels from PyPI with the
+same constraints (about 140 MB) and saves them at once, before the tests run.
+The `archive` job installs `holidays` from the same wheelhouse when it is
+cached, and from PyPI otherwise. CI keeps installing from PyPI.
+
+**Why borsapy is installed with `--no-deps`.** borsapy 0.10.2 (and 0.11.0)
+requires `tradingview-screener`, which was removed from PyPI and GitHub, so a
+normal install can no longer resolve. Vade never uses the borsapy stock scanner
+that needs it. So borsapy sits alone in `requirements-borsapy.txt` and is
+installed with `--no-deps`; its other dependencies are listed in
+`requirements.txt` with the lower bounds borsapy declares; the lock leaves
+`tradingview-screener` out through `constraints-exclude.txt`; and
+`scripts/tradingview_screener_stub.py` registers a placeholder module before
+`scripts/update_data.py` imports borsapy, which raises a clear error if
+anything ever calls it. If the real package is installed, it is used instead.
+`tests/test_constraints.py` checks that list against borsapy's metadata
+wherever borsapy is installed.
+
+**Updating dependencies.** Edit the pin in `requirements.txt`,
+`requirements-borsapy.txt` or `requirements-dev.txt`, then regenerate the
+constraints with
 [uv](https://docs.astral.sh/uv/) and network access:
 
 ```bash
@@ -617,10 +645,17 @@ bash scripts/lock_dependencies.sh            # keeps every other pin that still 
 bash scripts/lock_dependencies.sh --upgrade  # resolves everything afresh
 ```
 
-If borsapy changed, re-record the responses as the
+If borsapy changed, update its dependency list in `requirements.txt` to match
+its new metadata (minus `tradingview-screener`) and re-record the responses as the
 [fixtures README](tests/fixtures/borsapy/README.md) describes. Then reinstall
 with `-c constraints.txt` and run the tests. `tests/test_constraints.py` fails,
-offline, while a direct pin and `constraints.txt` disagree.
+offline, while a direct pin and `constraints.txt` disagree, and, with borsapy
+installed, while `requirements.txt` misses one of borsapy's dependencies.
+
+Re-locking changes the refresh's wheelhouse cache key, so the first Pages run
+after it reaches `main` downloads the new wheels from PyPI once and caches them;
+later runs install from the cache again. That first run needs PyPI to serve
+every pinned package.
 
 **Recorded-response tests.** `tests/test_update_data_replay.py` runs the
 updater end to end, offline, against real borsapy 0.10.2 responses recorded in
@@ -834,8 +869,10 @@ comparison changes, and hides with the selection.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every pull request, on pushes to branches
-other than `main`, and on demand. It never deploys. It runs the updater tests
+`.github/workflows/ci.yml` runs on every pull request, on every push (`main`
+included), on demand, and once a weekday at 21:50 UTC (00:50 TRT), after the
+23:20 TRT Pages run has archived the day's close. So a direct commit to `main`
+or a new close that breaks the page fails CI the same day. It never deploys. It runs the updater tests
 offline on Python 3.10 and 3.12, checks `app.js` syntax with `node --check`,
 checks that `data/market.json` parses, validates it and
 `tests/fixtures/market.json` with `scripts/snapshot_schema.py`, and assembles
@@ -844,8 +881,10 @@ is missing, and lints both workflows with a pinned, checksum-verified
 `actionlint` release. `tests/test_workflows.py` checks the workflows' design:
 every job has a timeout, `archive` doesn't wait on the Pages build, write
 permissions stay per job, every action is on its Node 24 major, and every
-`data-history` fetch goes through `scripts/fetch_history.sh`, and every
-`pip install` passes `--constraint constraints.txt`.
+`data-history` fetch goes through `scripts/fetch_history.sh`, every
+`pip install` passes `--constraint constraints.txt`, the refresh installs only
+from its cached wheelhouse, saved before the tests run, and CI keeps running on
+pushes to `main` and on its weekday schedule with no write permission.
 A separate `smoke` job installs `requirements-dev.txt` and Chromium and runs
 `python -m unittest tests/e2e/test_dashboard_smoke.py -v`, including the
 accessibility audit.

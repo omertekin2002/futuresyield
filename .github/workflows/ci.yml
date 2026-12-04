@@ -3,8 +3,14 @@ name: CI
 on:
   pull_request:
   push:
-    branches-ignore: [main]
   workflow_dispatch:
+  # Once a weekday after the end-of-day archive: pages.yml's 23:20 TRT
+  # (20:20 UTC) run appends the day's close to data-history, and this run
+  # checks the real archive with the smoke and audit jobs. 21:50 UTC is
+  # 00:50 TRT, Tuesday to Saturday. GitHub may start it late; any time before
+  # the next session still catches a close the page can't open.
+  schedule:
+    - cron: "50 21 * * 1-5"
 
 permissions:
   contents: read
@@ -33,10 +39,17 @@ jobs:
           cache: pip
           cache-dependency-path: |
             requirements.txt
+            requirements-borsapy.txt
             constraints.txt
 
       - name: Install data dependencies
         run: python -m pip install --requirement requirements.txt --constraint constraints.txt
+
+      # --no-deps: borsapy requires tradingview-screener, which PyPI no longer
+      # serves; requirements.txt lists its other dependencies, and
+      # scripts/tradingview_screener_stub.py stands in for the missing module.
+      - name: Install borsapy without tradingview-screener
+        run: python -m pip install --no-deps --requirement requirements-borsapy.txt --constraint constraints.txt
 
       - name: Run updater tests
         run: python -m unittest discover -s tests -v

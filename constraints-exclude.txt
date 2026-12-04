@@ -1,0 +1,5 @@
+# Packages scripts/lock_dependencies.sh leaves out of constraints.txt.
+# tradingview-screener: borsapy requires it, but it was removed from PyPI and
+# GitHub, and Vade never calls the borsapy scanner that uses it. borsapy is
+# installed with --no-deps instead (see requirements-borsapy.txt).
+tradingview-screener

@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# The wheelhouse cache key (in refresh and archive) includes this, so a new
+# Python version never restores wheels built for the old one.
+env:
+  PYTHON_VERSION: "3.12"
+
 # Concurrency is set per job, not per workflow: a workflow-level group would
 # cancel the whole run, including an archive push already in progress. Refresh,
 # build and deploy use separate groups so an older run's job cannot cancel a
@@ -34,14 +39,43 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            constraints.txt
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # The refresh installs only from a wheelhouse kept in the Actions cache,
+      # never from PyPI, so a package PyPI stops serving (or a PyPI outage)
+      # can't stop it while the lock is unchanged. The key covers all three
+      # dependency files: a re-lock changes it, and the next run downloads the
+      # new wheels once and caches them. The hourly runs keep it from expiring.
+      - name: Restore dependency wheelhouse
+        id: wheelhouse
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/wheelhouse
+          key: wheelhouse-${{ runner.os }}-${{ runner.arch }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('requirements.txt', 'requirements-borsapy.txt', 'constraints.txt') }}
+
+      - name: Download dependency wheels from PyPI
+        if: steps.wheelhouse.outputs.cache-hit != 'true'
+        run: |
+          python -m pip download --requirement requirements.txt --constraint constraints.txt --dest "$RUNNER_TEMP/wheelhouse"
+          python -m pip download --no-deps --requirement requirements-borsapy.txt --constraint constraints.txt --dest "$RUNNER_TEMP/wheelhouse"
+
+      # Saved at once, not when the job ends, so a failing test or updater run
+      # still leaves the wheelhouse cached for the next run.
+      - name: Save dependency wheelhouse
+        if: steps.wheelhouse.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/wheelhouse
+          key: ${{ steps.wheelhouse.outputs.cache-primary-key }}
 
       - name: Install data dependencies
-        run: python -m pip install --requirement requirements.txt --constraint constraints.txt
+        run: python -m pip install --no-index --find-links "$RUNNER_TEMP/wheelhouse" --requirement requirements.txt --constraint constraints.txt
+
+      # --no-deps: borsapy requires tradingview-screener, which PyPI no longer
+      # serves; requirements.txt lists its other dependencies, and
+      # scripts/tradingview_screener_stub.py stands in for the missing module.
+      - name: Install borsapy without tradingview-screener
+        run: python -m pip install --no-index --find-links "$RUNNER_TEMP/wheelhouse" --no-deps --requirement requirements-borsapy.txt --constraint constraints.txt
 
       - name: Run updater tests
         run: python -m unittest discover -s tests -v
@@ -131,9 +165,23 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Install holiday calendar
+      # Read-only: the refresh job fills and saves this wheelhouse. On a miss
+      # holidays comes from PyPI, so a cold cache never blocks the archive.
+      - name: Restore dependency wheelhouse
+        id: wheelhouse
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/wheelhouse
+          key: wheelhouse-${{ runner.os }}-${{ runner.arch }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('requirements.txt', 'requirements-borsapy.txt', 'constraints.txt') }}
+
+      - name: Install holiday calendar from the wheelhouse
+        if: steps.wheelhouse.outputs.cache-hit == 'true'
+        run: python -m pip install --no-index --find-links "$RUNNER_TEMP/wheelhouse" "$(grep '^holidays==' requirements.txt)" --constraint constraints.txt
+
+      - name: Install holiday calendar from PyPI
+        if: steps.wheelhouse.outputs.cache-hit != 'true'
         run: python -m pip install "$(grep '^holidays==' requirements.txt)" --constraint constraints.txt
 
       - name: Download snapshot
