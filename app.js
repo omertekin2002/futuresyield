@@ -5,6 +5,9 @@ const HISTORY_URL = "data/history";
 const HISTORY_DATE = /^\d{4}-\d{2}-\d{2}$/;
 // The per-market History file scripts/build_history_series.py writes.
 const HISTORY_BUNDLE_SCHEMA_VERSION = 1;
+// The weekdays VİOP held no session, which scripts/build_calendar.py writes.
+const CALENDAR_URL = "data/calendar.json";
+const CALENDAR_SCHEMA_VERSION = 1;
 // A maturity in a shared link: its month, as maturityKey() gives it.
 const MATURITY_MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -149,6 +152,12 @@ const state = {
   historyIndexReadAt: null,
   historyIndexFailed: false,
   historyIndexRequest: null,
+  // The VİOP calendar the archive's gaps are told apart with, as
+  // { firstDay, lastDay, closures: Map(ISO date -> holiday name) }, or null
+  // until it loads; and its read in flight, or null. Without it every gap
+  // says it may have been a holiday or a missed capture.
+  calendar: null,
+  calendarRequest: null,
   // The close and comparison a link asked for while the history index had
   // never been read, as { date, compare } with either null, kept until a
   // read can settle them; null when nothing waits. linkRequestId counts the
@@ -1819,11 +1828,6 @@ function historyDaysOnScreen(reference = referenceDate()) {
   return reference ? state.historyDays.filter((day) => day <= reference) : [];
 }
 
-// Weekdays strictly between two ISO dates, the earlier one first.
-function weekdaysBetween(earlier, later) {
-  return weekdayDatesBetween(earlier, later).length;
-}
-
 // The weekdays strictly between two ISO dates, oldest first.
 function weekdayDatesBetween(earlier, later) {
   const days = [];
@@ -1849,6 +1853,63 @@ function uncapturedWeekdays(days) {
   if (days.length < 2) return [];
   const archived = new Set(days);
   return weekdayDatesBetween(days[days.length - 1], days[0]).filter((day) => !archived.has(day));
+}
+
+// The calendar, if it covers every one of days (ISO dates), else null: a
+// gap is told apart only when the calendar can speak for all of it.
+function gapCalendar(days) {
+  const calendar = state.calendar;
+  if (!calendar) return null;
+  return days.every((day) => day >= calendar.firstDay && day <= calendar.lastDay)
+    ? calendar
+    : null;
+}
+
+// Weekdays with no archived close split by the calendar: market holidays,
+// when VİOP held no session, as { day, name }, and trading days with no
+// capture, each oldest first. Null when the calendar can't tell them apart.
+function splitGapDays(days) {
+  const calendar = gapCalendar(days);
+  if (!calendar) return null;
+  const holidays = [];
+  const missed = [];
+  days.forEach((day) => {
+    if (calendar.closures.has(day)) holidays.push({ day, name: calendar.closures.get(day) });
+    else missed.push(day);
+  });
+  return { holidays, missed };
+}
+
+// What a run of weekdays with no archived close was, as the History table
+// and chart say it: "No session on 1 weekday (Republic Day).", "No archived
+// close for 2 trading days (missed capture).", or both. Without the
+// calendar it never says which.
+function gapText(days) {
+  const split = splitGapDays(days);
+  if (!split) {
+    return `No archived close for ${countText(days.length, "weekday", "weekdays")} ` +
+      "(a holiday or a missed capture).";
+  }
+  const parts = [];
+  if (split.holidays.length) {
+    const names = [...new Set(split.holidays.map((holiday) => holiday.name))].join(", ");
+    parts.push(`No session on ${countText(split.holidays.length, "weekday", "weekdays")} (${names})`);
+  }
+  if (split.missed.length) {
+    const text = `archived close for ${countText(split.missed.length, "trading day", "trading days")} ` +
+      "(missed capture)";
+    parts.push(parts.length ? `no ${text}` : `No ${text}`);
+  }
+  return `${parts.join("; ")}.`;
+}
+
+// Which kind of gap days is, for styling: "holiday", "missed", "mixed", or
+// "unknown" without the calendar.
+function gapKind(days) {
+  const split = splitGapDays(days);
+  if (!split) return "unknown";
+  if (!split.missed.length) return "holiday";
+  return split.holidays.length ? "mixed" : "missed";
 }
 
 function countText(count, one, many) {
@@ -2052,18 +2113,17 @@ function historyRow(row) {
   return tr;
 }
 
-// A separator for weekdays with no archived close between two rows. It never
-// says which: the day may have been a holiday or a missed capture.
-function historyGapRow(weekdays) {
+// A separator for weekdays with no archived close between two rows, saying
+// which were market holidays and which missed captures (see gapText).
+function historyGapRow(days) {
   const tr = document.createElement("tr");
   tr.className = "history-gap";
   tr.dataset.state = "gap";
+  tr.dataset.gapKind = gapKind(days);
   const cell = document.createElement("td");
   cell.colSpan = 6;
   const text = document.createElement("span");
-  text.textContent =
-    `No archived close for ${countText(weekdays, "weekday", "weekdays")} ` +
-    "(a holiday or a missed capture).";
+  text.textContent = gapText(days);
   cell.append(text);
   tr.append(cell);
   return tr;
@@ -2192,8 +2252,8 @@ function renderInspectorHistory(contract) {
   rows.forEach((row, index) => {
     const previous = rows[index - 1];
     if (previous) {
-      const weekdays = weekdaysBetween(row.day, previous.day);
-      if (weekdays) body.push(historyGapRow(weekdays));
+      const days = weekdayDatesBetween(row.day, previous.day);
+      if (days.length) body.push(historyGapRow(days));
     }
     body.push(historyRow(row));
   });
@@ -2406,16 +2466,16 @@ function renderHistoryChart() {
   let segment = [];
   rows.forEach((row, index) => {
     const previous = rows[index - 1];
-    const weekdays = previous ? weekdaysBetween(previous.day, row.day) : 0;
+    const gapDays = previous ? weekdayDatesBetween(previous.day, row.day) : [];
+    const weekdays = gapDays.length;
     if (weekdays) {
       const band = svgNode("rect", {
         x: x(previous.day), y: bottom - HISTORY_STRIP,
         width: Math.max(1, x(row.day) - x(previous.day)), height: HISTORY_STRIP,
         fill: "url(#history-gap-hatch)", class: "history-gap", "data-gap": weekdays,
+        "data-gap-kind": gapKind(gapDays),
       });
-      band.append(svgNode("title", {},
-        `No archived close for ${countText(weekdays, "weekday", "weekdays")} ` +
-        "(a holiday or a missed capture)."));
+      band.append(svgNode("title", {}, gapText(gapDays)));
       gaps.append(band);
     }
     if (row.value === null || weekdays) {
@@ -3938,8 +3998,9 @@ function renderHistoryControl() {
 
 // How much the archive covers, beside the View menu: the number of closes
 // since the earliest, then the weekdays between the earliest and latest with
-// no close, listed in a disclosure. It reads only the history index and never
-// says why a day is missing.
+// no close, listed in a disclosure. With the VİOP calendar it counts only the
+// trading days not captured and lists the market holidays apart; without it,
+// it never says why a day is missing.
 function renderHistoryCoverage() {
   const container = elements.historyCoverage;
   const days = state.historyDays;
@@ -3954,14 +4015,15 @@ function renderHistoryCoverage() {
     `${countText(days.length, "close", "closes")} since ${formatDay(days[days.length - 1])}`;
   const separator = document.createTextNode(" · ");
   const missing = uncapturedWeekdays(days);
+  const split = splitGapDays(missing);
   if (!missing.length) {
     const none = document.createElement("span");
-    none.textContent = "no weekday missing";
+    none.textContent = split ? "no trading day missing" : "no weekday missing";
     container.replaceChildren(closes, separator, none);
     return;
   }
   // Keep the disclosure open, and keyboard focus on it, across a re-read of
-  // the index.
+  // the index or the calendar arriving.
   const previous = container.querySelector("details");
   const open = Boolean(previous?.open);
   const focused = Boolean(previous?.contains(document.activeElement));
@@ -3969,18 +4031,43 @@ function renderHistoryCoverage() {
   details.className = "history-coverage-gaps";
   details.id = "history-coverage-gaps";
   const summary = document.createElement("summary");
-  summary.textContent = `${countText(missing.length, "weekday", "weekdays")} not captured`;
-  const note = document.createElement("p");
-  note.textContent = "No archived close on these weekdays. Each may have been a public holiday or a missed capture.";
-  const list = document.createElement("ul");
-  list.append(...missing.map((day) => {
-    const item = document.createElement("li");
-    item.textContent = `${formatWeekday(day)}: no capture`;
-    return item;
-  }));
   const panel = document.createElement("div");
   panel.className = "history-coverage-list";
-  panel.append(note, list);
+  const group = (text, items) => {
+    const note = document.createElement("p");
+    note.textContent = text;
+    const list = document.createElement("ul");
+    list.append(...items.map((itemText) => {
+      const item = document.createElement("li");
+      item.textContent = itemText;
+      return item;
+    }));
+    panel.append(note, list);
+  };
+  if (!split) {
+    summary.textContent = `${countText(missing.length, "weekday", "weekdays")} not captured`;
+    group(
+      "No archived close on these weekdays. Each may have been a public holiday or a missed capture.",
+      missing.map((day) => `${formatWeekday(day)}: no capture`),
+    );
+  } else {
+    summary.textContent = split.missed.length
+      ? `${countText(split.missed.length, "trading day", "trading days")} not captured`
+      : `no trading day missing (${countText(split.holidays.length, "market holiday", "market holidays")})`;
+    if (split.missed.length) {
+      group(
+        "No archived close on these trading days.",
+        split.missed.map((day) => `${formatWeekday(day)}: no capture`),
+      );
+    }
+    if (split.holidays.length) {
+      group(
+        "Market holidays, when VİOP held no session.",
+        split.holidays.map(({ day, name }) => `${formatWeekday(day)}: market holiday (${name})`),
+      );
+    }
+  }
+  details.dataset.calendar = split ? "loaded" : "unavailable";
   details.append(summary, panel);
   details.addEventListener("toggle", () => syncCoverageScroll(details));
   container.replaceChildren(closes, separator, details);
@@ -3996,7 +4083,10 @@ function syncCoverageScroll(details) {
   if (details.open && panel.scrollHeight > panel.clientHeight) {
     panel.tabIndex = 0;
     panel.setAttribute("role", "region");
-    panel.setAttribute("aria-label", "Weekdays not captured");
+    panel.setAttribute(
+      "aria-label",
+      details.dataset.calendar === "loaded" ? "Weekdays with no archived close" : "Weekdays not captured",
+    );
   } else {
     panel.removeAttribute("tabindex");
     panel.removeAttribute("role");
@@ -4039,6 +4129,10 @@ function loadHistoryIndex() {
 }
 
 async function readHistoryIndex() {
+  // The calendar loads with the first read of the index, and again with a
+  // later one while it has never loaded. The index waits for it, so its
+  // closes are drawn with the gaps already told apart.
+  const calendar = state.calendar ? null : loadCalendar();
   let days;
   try {
     const response = await fetch(`${HISTORY_URL}/index.json?v=${Date.now()}`, {
@@ -4061,10 +4155,59 @@ async function readHistoryIndex() {
     state.historyIndexFailed = true;
     return;
   }
+  await calendar;
   state.historyIndexFailed = false;
   state.historyIndexReadAt = Date.now();
   setHistoryDays([...new Set(days)].sort().reverse());
   openPendingLink();
+}
+
+// Read the VİOP calendar, one read at a time. It never rejects: while it
+// can't be read, the archive's gaps keep saying "a holiday or a missed
+// capture", and the next read of the history index tries it again.
+function loadCalendar() {
+  state.calendarRequest ??= readCalendar().finally(() => {
+    state.calendarRequest = null;
+  });
+  return state.calendarRequest;
+}
+
+async function readCalendar() {
+  let calendar;
+  try {
+    const response = await fetch(CALENDAR_URL, { cache: "no-cache" });
+    if (!response.ok) throw new Error(`Market calendar returned ${response.status}`);
+    calendar = parseCalendar(await response.json());
+  } catch (error) {
+    console.warn(
+      "The market calendar is unavailable; archive gaps won't say which were holidays.",
+      error,
+    );
+    return;
+  }
+  state.calendar = calendar;
+  // Redraw what tells gaps apart, if it is already on screen.
+  renderHistoryCoverage();
+  if (state.snapshot) renderInspectorHistory(selectedContract());
+}
+
+// The calendar file as the page uses it; throws if it isn't one.
+function parseCalendar(data) {
+  const isDay = (value) => typeof value === "string" && HISTORY_DATE.test(value);
+  if (data?.schema_version !== CALENDAR_SCHEMA_VERSION) {
+    throw new Error(`Unsupported market calendar schema ${data?.schema_version}`);
+  }
+  if (!isDay(data.first_day) || !isDay(data.last_day) || !Array.isArray(data.closures)) {
+    throw new Error("Market calendar has no first_day, last_day or closures");
+  }
+  const closures = new Map();
+  data.closures.forEach((entry) => {
+    if (!isDay(entry?.date) || typeof entry.name !== "string" || !entry.name) {
+      throw new Error(`Market calendar has an invalid closure: ${JSON.stringify(entry)}`);
+    }
+    closures.set(entry.date, entry.name);
+  });
+  return { firstDay: data.first_day, lastDay: data.last_day, closures };
 }
 
 // Read the index again if the last read failed or is too old.
