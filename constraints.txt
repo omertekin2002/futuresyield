@@ -38,7 +38,9 @@ h11==0.16.0
     #   httpcore
     #   httpcore2
 holidays==0.100
-    # via -r requirements.txt
+    # via
+    #   -r requirements-dev.txt
+    #   -r requirements.txt
 httpcore==1.0.9
     # via httpx
 httpcore2==2.14.0 ; python_full_version < '3.11' and sys_platform != 'emscripten'

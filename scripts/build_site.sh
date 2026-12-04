@@ -10,6 +10,10 @@
 # scripts/build_history_series.py then derives one History file per market,
 # _site/data/history/markets/<KEY>.json, from the copied closes, and fails the
 # build if the index lists a close that is missing or unreadable.
+#
+# scripts/build_calendar.py then writes _site/data/calendar.json, the weekdays
+# VİOP held no session, so the dashboard can tell a market holiday from a
+# missed capture. It needs the holidays package and fails the build without it.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -31,3 +35,5 @@ else
   echo "No history manifest at $history_dir/index.json; building without history"
   printf '{"schema_version": 1, "days": []}\n' > _site/data/history/index.json
 fi
+
+python3 scripts/build_calendar.py _site/data/calendar.json _site/data/history/index.json

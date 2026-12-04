@@ -71,6 +71,15 @@ jobs:
       - name: Validate market snapshots against the schema
         run: python3 -m scripts.snapshot_schema data/market.json tests/fixtures/market.json
 
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # build_site.sh writes the VİOP calendar with scripts/build_calendar.py.
+      - name: Install holiday calendar
+        run: python -m pip install "$(grep '^holidays==' requirements.txt)" --constraint constraints.txt
+
       - name: Assemble static site
         run: bash scripts/build_site.sh
 
