@@ -129,6 +129,8 @@ STALE_TRADES = {
     "EURTRYZ2027": "06 Oct 22:58",
 }
 STALE_NOTE = ", last traded before the market’s latest quote day"
+# The board's screen-reader words after a "—" last trade.
+NO_TRADE_TIME_NOTE = ", the quote carried no trade time"
 # Each chart's canvas, its stale-point key, its empty-chart message and the
 # state list app.js keeps its points in.
 STALE_CHARTS = (
@@ -939,7 +941,7 @@ class DashboardSmokeTests(unittest.TestCase):
                 texts.append(f"Last trade {stale_trades[contract['symbol']]} stale{STALE_NOTE}")
                 stale.append(contract["label"])
             elif contract["updated_at"] in (None, snapshot["generated_at"]):
-                texts.append("Last trade —")
+                texts.append(f"Last trade —{NO_TRADE_TIME_NOTE}")
             else:
                 # Every fixture time is stored in Istanbul time.
                 texts.append(f"Last trade {contract['updated_at'][11:16]}")
@@ -980,7 +982,8 @@ class DashboardSmokeTests(unittest.TestCase):
         expect(tooltip).to_contain_text("Last trade 13:49")
         expect(tooltip).not_to_contain_text("stale")
         self.hover_label("#yield-chart", "Aug 2027", "yieldChartPoints")
-        expect(self.page.locator("#yield-tooltip")).to_contain_text("Last trade —")
+        expect(self.page.locator("#yield-tooltip")).to_contain_text("No last trade time")
+        expect(self.page.locator("#yield-tooltip")).not_to_contain_text("Last trade")
         # Clear of the charts, so a scroll can't put the pointer back on one.
         self.page.mouse.move(0, 0)
 
@@ -1045,14 +1048,17 @@ class DashboardSmokeTests(unittest.TestCase):
                 self.assertEqual(flagged, stale)
                 self.assertEqual(len(self.chart_points(kind)) - len(compare_only), plotted)
                 self.assertFalse(any(compare_only), "a compare-only point is flagged stale")
+                # The key's other entries, such as "Time unknown", follow it.
                 if stale:
                     expect(self.page.locator(key)).to_be_visible()
-                    expect(self.page.locator(key)).to_have_text(f"Stale: {count}")
+                    expect(self.page.locator(key)).to_have_text(
+                        re.compile(rf"^Stale: {re.escape(count)}( |$)")
+                    )
                     expect(self.page.locator(canvas)).to_have_attribute(
                         "aria-label", re.compile(re.escape(count)),
                     )
                 else:
-                    expect(self.page.locator(key)).to_be_hidden()
+                    expect(self.page.locator(key)).not_to_contain_text("Stale:")
                     expect(self.page.locator(canvas)).not_to_have_attribute(
                         "aria-label", re.compile("last traded before"),
                     )
@@ -1149,6 +1155,219 @@ class DashboardSmokeTests(unittest.TestCase):
         expect(self.page.locator("#yield-summary")).to_contain_text(
             f"Highest annualized yield is {annualized} at Jul 2027, which is stale"
         )
+
+    # Points without a last-trade time
+
+    def drawn_markers(self):
+        """Redraw both charts and return each current-curve marker drawn, by chart:
+        its x, its shape and whether it was drawn stale or time unknown."""
+        return self.page.evaluate(
+            """() => {
+                const drawn = { "curve-chart": [], "yield-chart": [] };
+                const wrap = (name, shape) => {
+                    const original = window[name];
+                    window[name] = (context, point, options) => {
+                        drawn[context.canvas.id]?.push({
+                            x: point.x,
+                            shape,
+                            stale: Boolean(options.stale),
+                            timeUnknown: Boolean(options.timeUnknown),
+                        });
+                        return original(context, point, options);
+                    };
+                    return original;
+                };
+                const round = wrap("drawPointMarker", "round");
+                const triangle = wrap("drawNearExpiryMarker", "triangle");
+                try {
+                    renderCharts();
+                } finally {
+                    window.drawPointMarker = round;
+                    window.drawNearExpiryMarker = triangle;
+                }
+                return drawn;
+            }"""
+        )
+
+    def unknown_points(self, kind):
+        """The labels of the slots app.js flags time unknown, and of every compare-only slot."""
+        return self.page.evaluate(
+            f"""() => [
+                state.{kind}.filter((point) => point.timeUnknown).map((point) => point.label),
+                state.{kind}.filter((point) => !point.current).map((point) => point.timeUnknown),
+            ]"""
+        )
+
+    def assert_time_unknown_charts(self, snapshot, key):
+        """Both charts mark exactly the priced contracts of the day on screen
+        whose quote carried no usable trade time, with the key and labels to match."""
+        market = snapshot["markets"][key]
+        unknown_time = (None, snapshot["generated_at"])
+        markers = self.drawn_markers()
+        for canvas, key_selector, _, kind in STALE_CHARTS:
+            with self.subTest(chart=canvas):
+                field = "last" if kind == "chartPoints" else "daily_yield_percent"
+                plotted = [c for c in market["contracts"] if c[field] is not None]
+                unknown = [c["label"] for c in plotted if c["updated_at"] in unknown_time]
+                flagged, compare_only = self.unknown_points(kind)
+                self.assertEqual(flagged, unknown)
+                self.assertFalse(any(compare_only), "a compare-only point is flagged")
+                # The canvas drew the time-unknown marker on exactly those points.
+                by_x = {round(point["x"], 3): point["label"] for point in self.chart_points(kind)}
+                drawn = markers[canvas.lstrip("#")]
+                self.assertEqual(len(drawn), len(plotted))
+                self.assertEqual(
+                    [by_x[round(marker["x"], 3)] for marker in drawn if marker["timeUnknown"]],
+                    unknown,
+                )
+                self.assertFalse(any(m["stale"] and m["timeUnknown"] for m in drawn))
+                entry = self.page.locator(f'{key_selector} [data-key-entry="time-unknown"]')
+                if unknown:
+                    total = len(plotted)
+                    one = len(unknown) == 1
+                    count = (
+                        f"{len(unknown)} of {total} {'maturity' if total == 1 else 'maturities'} "
+                        f"{'has' if one else 'have'} no last-trade time; "
+                        f"{'its price' if one else 'their prices'} may be from an earlier day."
+                    )
+                    expect(self.page.locator(key_selector)).to_be_visible()
+                    expect(entry).to_be_visible()
+                    expect(entry).to_have_text(f"Time unknown: {count}")
+                    expect(entry.locator("svg.unknown-swatch")).to_have_attribute(
+                        "aria-hidden", "true",
+                    )
+                    expect(self.page.locator(canvas)).to_have_attribute(
+                        "aria-label", re.compile(re.escape(count)),
+                    )
+                else:
+                    expect(entry).to_have_count(0)
+                    expect(self.page.locator(canvas)).not_to_have_attribute(
+                        "aria-label", re.compile("no last-trade time"),
+                    )
+
+    def test_charts_mark_exactly_the_points_without_a_trade_time(self):
+        usd = self.snapshot["markets"]["USDTRY"]["contracts"]
+        # The fixture has both kinds: a null time and the generated_at stand-in.
+        self.assertTrue(any(c["updated_at"] is None for c in usd))
+        self.assertTrue(any(c["updated_at"] == self.snapshot["generated_at"] for c in usd))
+        for key in self.snapshot["market_order"]:
+            with self.subTest(market=key):
+                self.open_dashboard(f"?market={key}")
+                self.assert_market(key)
+                self.assert_time_unknown_charts(self.snapshot, key)
+        # USD/TRY marks the null Aug 2027 and the stand-in Nov 2026 among others,
+        # and the stale entry still leads the key.
+        self.open_dashboard("?market=USDTRY")
+        flagged, _ = self.unknown_points("chartPoints")
+        self.assertIn("Aug 2027", flagged)
+        self.assertIn("Nov 2026", flagged)
+        self.assertNotIn("Jul 2027", flagged)
+        expect(self.page.locator("#yield-key")).to_have_text(re.compile(r"^Stale: .* Time unknown: "))
+
+    def test_unpriced_and_timed_contracts_are_not_marked(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        market = snapshot["markets"]["USDTRY"]
+        spot = market["spot"]["last"]
+        # Aug 2027 loses its price: it is neither plotted nor counted.
+        august = next(c for c in market["contracts"] if c["symbol"] == "USDTRYQ2027")
+        august["last"] = None
+        set_yields(august, spot)
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+        labels = [point["label"] for point in self.chart_points()]
+        self.assertNotIn("Aug 2027", labels)
+        self.assert_time_unknown_charts(snapshot, "USDTRY")
+
+        # Every quote with a time on the latest quote day: no entry, and with
+        # no stale contract either, no key at all.
+        for contract in market["contracts"]:
+            contract["updated_at"] = "2026-10-07T13:00:00+03:00"
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+        self.assert_time_unknown_charts(snapshot, "USDTRY")
+        for _, key, _, _ in STALE_CHARTS:
+            expect(self.page.locator(key)).to_be_hidden()
+        self.assertEqual(self.unknown_points("chartPoints")[0], [])
+
+    def test_near_expiry_point_without_a_trade_time_keeps_its_triangle(self):
+        snapshot = shift_snapshot(self.snapshot, NEAR_EXPIRY_DAY)
+        october = snapshot["markets"]["USDTRY"]["contracts"][0]
+        self.assertEqual((october["label"], october["days_to_maturity"]), ("Oct 2026", 2))
+        october["updated_at"] = None
+        self.open_near_expiry(snapshot, "?market=USDTRY&period=annualized")
+        self.assert_time_unknown_charts(snapshot, "USDTRY")
+        markers = self.drawn_markers()["yield-chart"]
+        october_x = round(self.chart_points("yieldChartPoints")[0]["x"], 3)
+        drawn = [m for m in markers if round(m["x"], 3) == october_x]
+        self.assertEqual(
+            [(m["shape"], m["timeUnknown"]) for m in drawn], [("triangle", True)],
+        )
+        expect(self.page.locator('#yield-key [data-key-entry="near-expiry"]')).to_be_visible()
+        expect(self.page.locator('#yield-key [data-key-entry="time-unknown"]')).to_be_visible()
+
+    def test_time_unknown_yield_peak_is_named_in_the_tag_summary_and_label(self):
+        self.record_canvas_text()
+        snapshot = copy.deepcopy(self.snapshot)
+        market = snapshot["markets"]["USDTRY"]
+        # Make Aug 2027, whose quote has no trade time, the highest yield.
+        august = next(c for c in market["contracts"] if c["symbol"] == "USDTRYQ2027")
+        self.assertIsNone(august["updated_at"])
+        august["last"] *= 1.15
+        set_yields(august, market["spot"]["last"])
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+        peak = self.page.evaluate("() => state.yieldChartPoints.find((point) => point.isPeak)")
+        self.assertEqual(peak["label"], "Aug 2027")
+        self.assertTrue(peak["timeUnknown"])
+        self.assertFalse(peak["stale"])
+        daily = f"{august['daily_yield_percent']:+.4f}%"
+        self.assertEqual(self.peak_tag(), f"HIGHEST DAILY · {daily} · TIME UNKNOWN")
+        note = (
+            f"Highest daily yield is {daily} at Aug 2027, whose last-trade time is "
+            "unknown: its price may be from an earlier day."
+        )
+        expect(self.page.locator("#yield-summary")).to_contain_text(note)
+        expect(self.page.locator("#yield-chart")).to_have_attribute(
+            "aria-label", re.compile(re.escape(note)),
+        )
+        # No number changes: Highest and the range still count it.
+        expect(self.page.locator("#yield-summary")).to_contain_text(f"to {daily}.")
+
+        # Its tooltip and keyboard read-out say so.
+        chart = KEYBOARD_CHARTS[1]
+        self.tab_to("#yield-chart")
+        self.page.keyboard.press("Home")
+        labels = [point["label"] for point in self.chart_points("yieldChartPoints")]
+        for _ in range(labels.index("Aug 2027")):
+            self.page.keyboard.press("ArrowRight")
+        self.assert_keyboard_point(chart, "Aug 2027")
+        expect(self.page.locator("#yield-tooltip")).to_contain_text("No last trade time")
+        expect(self.page.locator("#yield-announcer")).to_contain_text(
+            "No last trade time. Highest daily yield."
+        )
+
+        self.page.locator('[data-yield-period="annualized"]').click()
+        annualized = f"{august['annualized_yield_percent']:+.2f}%"
+        self.assertEqual(self.peak_tag(), f"HIGHEST ANNUALIZED · {annualized} · TIME UNKNOWN")
+        expect(self.page.locator("#yield-summary")).to_contain_text(
+            f"Highest annualized yield is {annualized} at Aug 2027, whose last-trade time is unknown"
+        )
+
+    def test_time_unknown_marks_follow_the_day_on_screen_never_the_comparison(self):
+        self.open_dashboard("?market=USDTRY")
+        self.assert_time_unknown_charts(self.snapshot, "USDTRY")
+        before = self.page.locator("#yield-summary").inner_text()
+        # The compared close has Sep 2026, listed only then: it is never marked.
+        self.compare_select().select_option(ROLLED_DAY)
+        self.assert_comparing(ROLLED_DAY, LIVE_LABEL)
+        self.assertIn("Sep 2026", [point["label"] for point in self.chart_points()])
+        self.assert_time_unknown_charts(self.snapshot, "USDTRY")
+        expect(self.page.locator("#yield-summary")).to_have_text(before)
+        # A comparison tooltip gives the day on screen's line once.
+        self.hover_label("#curve-chart", "Aug 2027")
+        tooltip = self.page.locator("#chart-tooltip")
+        expect(tooltip).to_contain_text("No last trade time")
+        self.assertEqual(tooltip.inner_text().count("No last trade time"), 1)
 
     def unpriced_market(self, snapshot, key="XAUTRY"):
         """A copy of snapshot whose market key has no prices, and so no yields."""
@@ -7198,8 +7417,12 @@ class DashboardSmokeTests(unittest.TestCase):
                 if viewport:
                     self.reopen_at(FIXTURE_DAY_TIME, viewport=viewport)
                 self.open_dashboard("?market=USDTRY")
-                expect(self.page.locator("#curve-key")).to_be_visible()
-                expect(self.page.locator("#yield-key")).to_be_visible()
+                for key in ("#curve-key", "#yield-key"):
+                    expect(self.page.locator(key)).to_be_visible()
+                    expect(
+                        self.page.locator(f'{key} [data-key-entry="time-unknown"]')
+                    ).to_be_visible()
+                self.assert_no_sideways_scroll()
                 self.assert_accessible(f"stale key at {viewport or 'desktop'}")
         self.serve_snapshot(re.compile(r"/data/market\.json"), self.unpriced_market(self.snapshot))
         self.open_dashboard("?market=XAUTRY")

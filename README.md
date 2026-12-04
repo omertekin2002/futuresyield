@@ -984,18 +984,33 @@ of resource, must be added to the policy deliberately.
   A contract without a time is never marked stale. Snapshots written before
   `updated_at` could be null filled a missing time in with the snapshot's own
   `generated_at`, so a contract time equal to it also shows "—". Chart
-  tooltips and the keyboard read-out include the same line; with a comparison
-  on, it describes only the day on screen.
+  tooltips and the keyboard read-out include the same line, or "No last trade
+  time" in place of "—"; with a comparison on, it describes only the day on
+  screen.
 - **Stale points on the charts.** Both curves draw a stale contract as a
   larger, hollow point with a dotted outline instead of the solid round
-  marker, and the line still passes through it. Points without a trade time
-  ("—") are never stale and are drawn normally. Stale points stay plotted and
+  marker, and the line still passes through it. Stale points stay plotted and
   count towards the peak and the averages. When the day on screen has a stale
   point, a key under the chart reads, for example, "Stale: 2 of 16 maturities
   last traded before the latest quote day."; otherwise it is hidden. A stale
   yield peak keeps its ring, and its tag ends in **STALE**, for example
   `HIGHEST ANNUALIZED · 52.10% · STALE`. Only the day on screen is marked: the
   comparison line keeps its hollow squares.
+- **Points without a trade time on the charts.** A priced contract whose
+  quote carried no last-trade time (the board's "—", including the old
+  `generated_at` stand-in) is never stale, but its price may be from an
+  earlier day. Both curves draw it as a larger, hollow point with a dashed
+  outline and a small cross inside; a near-expiry one keeps its triangle and
+  gains the same dashed outline and cross. The line still passes through it,
+  and it stays plotted and counts towards the scale, the peak and the
+  averages. When the day on screen has such a point, the key reads, for
+  example, "Time unknown: 1 of 16 maturities has no last-trade time; its price
+  may be from an earlier day."; otherwise that entry is hidden. A yield peak
+  without a trade time keeps its ring, its tag ends in **TIME UNKNOWN**, for
+  example `HIGHEST ANNUALIZED · 31.82% · TIME UNKNOWN`, and the summary says
+  its last-trade time is unknown. Tooltips and the keyboard read-out say "No
+  last trade time", and the board's "—" tells screen readers the quote carried
+  no trade time. Only the day on screen is marked: comparison points never are.
 
 This project is for personal and educational use only. It is not investment
 advice. Review borsapy's upstream data-license disclaimer before use; commercial
