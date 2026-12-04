@@ -3792,10 +3792,13 @@ class DashboardSmokeTests(unittest.TestCase):
         )
         self.assertEqual(archived[4]["cells"], ["Not listed on this close."])
         gaps = [row["cells"] for row in rows if row["state"] == "gap"]
+        # The calendar tells each gap's market holidays from its missed
+        # trading days: 15 Jul 2026 was Democracy and National Unity Day.
         self.assertEqual(gaps, [
-            ["No archived close for 2 weekdays (a holiday or a missed capture)."],
-            ["No archived close for 16 weekdays (a holiday or a missed capture)."],
-            ["No archived close for 43 weekdays (a holiday or a missed capture)."],
+            ["No archived close for 2 trading days (missed capture)."],
+            ["No archived close for 16 trading days (missed capture)."],
+            ["No session on 1 weekday (Democracy and National Unity Day); "
+             "no archived close for 42 trading days (missed capture)."],
         ])
         self.assertEqual(self.errors, [])
 
@@ -4359,39 +4362,36 @@ class DashboardSmokeTests(unittest.TestCase):
         """The weekdays the open disclosure lists."""
         return self.page.locator("#history-coverage-gaps li").all_inner_texts()
 
-    def test_coverage_counts_closes_and_lists_an_uncaptured_weekday(self):
-        self.serve_history_index(
-            ["2026-10-26", "2026-10-27", "2026-10-28", "2026-10-30", "2026-11-02"]
-        )
+    def test_coverage_counts_closes_and_lists_an_uncaptured_trading_day(self):
+        # Mon 19 to Fri 23 Oct 2026 without Wed 21, a trading day.
+        self.serve_history_index(["2026-10-19", "2026-10-20", "2026-10-22", "2026-10-23"])
         self.open_dashboard()
         coverage = self.coverage()
         expect(coverage).to_be_visible()
         summary = coverage.locator("summary")
-        expect(summary).to_have_text("1 weekday not captured")
+        expect(summary).to_have_text("1 trading day not captured")
         self.assertEqual(
             coverage.evaluate("(node) => node.textContent"),
-            "5 closes since 26 Oct 2026 · 1 weekday not captured"
-            "No archived close on these weekdays. "
-            "Each may have been a public holiday or a missed capture."
-            "Thu 29 Oct 2026: no capture",
+            "4 closes since 19 Oct 2026 · 1 trading day not captured"
+            "No archived close on these trading days."
+            "Wed 21 Oct 2026: no capture",
         )
-        list_ = coverage.locator("ul")
+        list_ = coverage.locator(".history-coverage-list")
         expect(list_).to_be_hidden()
         # The arrow is decoration, left out of the summary's name.
-        self.assertEqual(self.disclosure_names(), ["1 weekday not captured"])
+        self.assertEqual(self.disclosure_names(), ["1 trading day not captured"])
 
-        # Opened from the keyboard, it lists exactly the one weekday, and
-        # reading it fetches nothing.
+        # Opened from the keyboard, it lists exactly the one day, and reading
+        # it fetches nothing.
         requests = []
         self.page.on("request", lambda request: requests.append(request.url))
         self.tab_to("#history-coverage summary")
         self.page.keyboard.press("Enter")
         expect(list_).to_be_visible()
         expect(coverage.locator(".history-coverage-list p")).to_have_text(
-            "No archived close on these weekdays. "
-            "Each may have been a public holiday or a missed capture."
+            "No archived close on these trading days."
         )
-        self.assertEqual(self.coverage_gaps(), ["Thu 29 Oct 2026: no capture"])
+        self.assertEqual(self.coverage_gaps(), ["Wed 21 Oct 2026: no capture"])
         # A one-day list doesn't scroll, so it is no extra tab stop.
         panel = coverage.locator(".history-coverage-list")
         expect(panel).not_to_have_attribute("tabindex", "0")
@@ -4400,11 +4400,240 @@ class DashboardSmokeTests(unittest.TestCase):
         expect(list_).to_be_hidden()
         self.assertEqual(requests, [])
 
+    # The archive as it stood once the close of 4 Dec 2026 was archived: every
+    # weekday from 26 Oct 2026 but Republic Day (29 Oct, no session) and the
+    # 2 and 3 Dec closes the refresh outage lost.
+    REAL_ARCHIVE_DAYS = [
+        day.isoformat()
+        for day in (date(2026, 10, 26) + timedelta(days=n) for n in range(40))
+        if day.weekday() < 5
+        and day.isoformat() not in ("2026-10-29", "2026-12-02", "2026-12-03")
+    ]
+
+    def test_coverage_counts_only_trading_days_and_lists_holidays_apart(self):
+        days = self.REAL_ARCHIVE_DAYS
+        self.assertEqual((days[0], days[-1], len(days)), ("2026-10-26", "2026-12-04", 27))
+        self.serve_history_index(days)
+        self.open_dashboard()
+        coverage = self.coverage()
+        expect(coverage.locator("summary")).to_have_text("2 trading days not captured")
+        self.assertEqual(
+            coverage.evaluate("(node) => node.textContent"),
+            "27 closes since 26 Oct 2026 · 2 trading days not captured"
+            "No archived close on these trading days."
+            "Wed 02 Dec 2026: no capture"
+            "Thu 03 Dec 2026: no capture"
+            "Market holidays, when VİOP held no session."
+            "Thu 29 Oct 2026: market holiday (Republic Day)",
+        )
+        coverage.locator("summary").click()
+        self.assertEqual(
+            [p.strip() for p in coverage.locator(".history-coverage-list p").all_inner_texts()],
+            ["No archived close on these trading days.",
+             "Market holidays, when VİOP held no session."],
+        )
+        self.assertEqual(
+            [items.locator("li").all_inner_texts()
+             for items in coverage.locator(".history-coverage-list ul").all()],
+            [["Wed 02 Dec 2026: no capture", "Thu 03 Dec 2026: no capture"],
+             ["Thu 29 Oct 2026: market holiday (Republic Day)"]],
+        )
+        if Axe is not None:
+            self.assert_accessible("coverage with a market holiday and missed captures")
+
+    def test_coverage_with_only_market_holidays_says_no_trading_day_is_missing(self):
+        # Mon 26 Oct 2026 to Mon 2 Nov, all but Republic Day.
+        self.serve_history_index(
+            ["2026-10-26", "2026-10-27", "2026-10-28", "2026-10-30", "2026-11-02"]
+        )
+        self.open_dashboard()
+        coverage = self.coverage()
+        summary = coverage.locator("summary")
+        expect(summary).to_have_text("no trading day missing (1 market holiday)")
+        self.assertEqual(
+            coverage.evaluate("(node) => node.textContent"),
+            "5 closes since 26 Oct 2026 · no trading day missing (1 market holiday)"
+            "Market holidays, when VİOP held no session."
+            "Thu 29 Oct 2026: market holiday (Republic Day)",
+        )
+        summary.click()
+        self.assertEqual(self.coverage_gaps(), ["Thu 29 Oct 2026: market holiday (Republic Day)"])
+
+    CALENDAR_URL = re.compile(r"/data/calendar\.json(\?|$)")
+
+    def route_calendar(self):
+        """Answer the calendar as control["mode"] says: "pass" serves the
+        built file, a dict serves that body, and a status code fails."""
+        control = {"mode": "503", "reads": 0}
+
+        def handle(route):
+            control["reads"] += 1
+            mode = control["mode"]
+            if mode == "pass":
+                route.fallback()
+            elif isinstance(mode, dict):
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(mode))
+            else:
+                route.fulfill(status=int(mode))
+
+        self.page.route(self.CALENDAR_URL, handle)
+        return control
+
+    def take_calendar_errors(self):
+        """Take the browser's reports of failed calendar reads off the errors."""
+        failed = [error for error in self.errors if "503" in error]
+        self.assertGreater(len(failed), 0, self.errors)
+        self.errors = [error for error in self.errors if error not in failed]
+
+    def test_without_the_calendar_every_gap_keeps_saying_holiday_or_missed_capture(self):
+        control = self.route_calendar()
+        index = self.route_history_index()
+        index["mode"] = ["2026-07-07", "2026-09-07", "2026-09-30", "2026-10-05", "2026-10-06"]
+        self.page.clock.install(time=FIXTURE_DAY_TIME)
+        self.open_dashboard("?market=USDTRY&maturity=2028-01")
+        self.index_read_settled()
+        missing = self.expected_uncaptured(index["mode"])
+        coverage = self.coverage()
+        expect(coverage).to_contain_text(
+            f"5 closes since 07 Jul 2026 · {len(missing)} weekdays not captured"
+        )
+        coverage.locator("summary").click()
+        expect(coverage.locator(".history-coverage-list p")).to_have_text(
+            "No archived close on these weekdays. "
+            "Each may have been a public holiday or a missed capture."
+        )
+        self.assertIn("Wed 15 Jul 2026: no capture", self.coverage_gaps())
+        self.page.keyboard.press("Escape")
+
+        # The History table and chart say the same, and otherwise work.
+        self.load_history(len(HISTORY_FIXTURE))
+        gaps = [row["cells"] for row in self.history_rows() if row["state"] == "gap"]
+        self.assertEqual(gaps, [
+            ["No archived close for 2 weekdays (a holiday or a missed capture)."],
+            ["No archived close for 16 weekdays (a holiday or a missed capture)."],
+            ["No archived close for 43 weekdays (a holiday or a missed capture)."],
+        ])
+        self.assertEqual(self.gap_band_titles(), [
+            "No archived close for 43 weekdays (a holiday or a missed capture).",
+            "No archived close for 16 weekdays (a holiday or a missed capture).",
+            "No archived close for 2 weekdays (a holiday or a missed capture).",
+        ])
+        self.assertEqual(
+            self.page.evaluate(
+                "() => [...document.querySelectorAll('#inspector-history-rows tr.history-gap')]"
+                ".map((row) => row.dataset.gapKind)"
+            ),
+            ["unknown"] * 3,
+        )
+        self.assertEqual(len(self.history_chart()["points"]), 4)
+        self.take_calendar_errors()
+
+        # A calendar that isn't one is no better than none.
+        reads = control["reads"]
+        control["mode"] = {"schema_version": 2, "first_day": "2026-01-01",
+                           "last_day": "2027-12-31", "closures": []}
+        index["mode"] = "pass"
+        self.page.clock.run_for("10:30")
+        self.index_read_settled()
+        self.assertGreater(control["reads"], reads)
+        expect(coverage).to_contain_text(f"{len(missing)} weekdays not captured")
+
+        # The next read of the index retries it, and the gaps are told apart
+        # in place.
+        control["mode"] = "pass"
+        self.page.clock.run_for("10:30")
+        expect(coverage).to_contain_text(
+            f"5 closes since 07 Jul 2026 · {len(missing) - 1} trading days not captured"
+        )
+        gaps = [row["cells"] for row in self.history_rows() if row["state"] == "gap"]
+        self.assertEqual(gaps[0], ["No archived close for 2 trading days (missed capture)."])
+        self.assertEqual(self.gap_band_titles()[0], (
+            "No session on 1 weekday (Democracy and National Unity Day); "
+            "no archived close for 42 trading days (missed capture)."
+        ))
+        # Once loaded, it isn't read again.
+        reads = control["reads"]
+        self.page.clock.run_for("10:30")
+        self.index_read_settled()
+        self.assertEqual(control["reads"], reads)
+
+    def gap_band_titles(self):
+        """Each History chart gap band's title, oldest first."""
+        return self.page.evaluate(
+            "() => [...document.querySelectorAll('#history-chart-svg rect.history-gap title')]"
+            ".map((title) => title.textContent)"
+        )
+
+    def test_history_gaps_say_which_were_holidays_and_which_missed_captures(self):
+        # The real archive's closes up to 1 Dec 2026, and 4 Dec live, each
+        # the fixture's counted from its own day.
+        today = "2026-12-04"
+        days = [day for day in self.REAL_ARCHIVE_DAYS if day < today]
+        bundle = {
+            "schema_version": 1,
+            "market": "USDTRY",
+            "days": [
+                {
+                    "date": day,
+                    "schema_version": self.snapshot["schema_version"],
+                    "generated_at": f"{day}T23:20:00+03:00",
+                    "market_date": day,
+                    "market": shift_snapshot(self.snapshot, day)["markets"]["USDTRY"],
+                }
+                for day in days
+            ],
+        }
+        live = shift_snapshot(self.snapshot, today)
+        self.reopen_at(f"{today}T23:40:00+03:00")
+        self.serve_history_index(days)
+        self.page.route(
+            re.compile(r"/data/history/markets/USDTRY\.json(\?|$)"),
+            lambda route: route.fulfill(
+                status=200, content_type="application/json", body=json.dumps(bundle)
+            ),
+        )
+        self.page.route(
+            re.compile(r"/data/market\.json(\?|$)"),
+            lambda route: route.fulfill(
+                status=200, content_type="application/json", body=json.dumps(live)
+            ),
+        )
+        self.open_dashboard("?market=USDTRY&maturity=2028-01")
+        self.load_history(len(days))
+        rows = self.history_rows()
+        gaps = [
+            (rows[index - 1]["day"], row["cells"][0], rows[index + 1]["day"])
+            for index, row in enumerate(rows) if row["state"] == "gap"
+        ]
+        self.assertEqual(gaps, [
+            (today, "No archived close for 2 trading days (missed capture).", "2026-12-01"),
+            ("2026-10-30", "No session on 1 weekday (Republic Day).", "2026-10-28"),
+        ])
+        self.assertEqual(
+            self.page.evaluate(
+                "() => [...document.querySelectorAll('#inspector-history-rows tr.history-gap')]"
+                ".map((row) => row.dataset.gapKind)"
+            ),
+            ["missed", "holiday"],
+        )
+        # The chart's bands, oldest first, say the same.
+        self.assertEqual(self.gap_band_titles(), [
+            "No session on 1 weekday (Republic Day).",
+            "No archived close for 2 trading days (missed capture).",
+        ])
+        self.assertEqual(self.history_chart()["gaps"], [1, 2])
+        for viewport in ({"width": 1280, "height": 900}, {"width": 375, "height": 812}):
+            with self.subTest(viewport=viewport):
+                self.page.set_viewport_size(viewport)
+                self.assert_no_sideways_scroll()
+                if Axe is not None:
+                    self.assert_accessible(f"History gaps at {viewport['width']}px")
+
     def test_coverage_list_closes_on_escape_a_click_elsewhere_or_leaving_it(self):
         self.open_dashboard()
         coverage = self.coverage()
         summary = coverage.locator("summary")
-        list_ = coverage.locator("ul")
+        list_ = coverage.locator(".history-coverage-list")
 
         # The fixture's long list scrolls, so it takes focus to be scrolled.
         self.tab_to("#history-coverage summary")
@@ -4413,7 +4642,7 @@ class DashboardSmokeTests(unittest.TestCase):
         panel = coverage.locator(".history-coverage-list")
         expect(panel).to_have_attribute("tabindex", "0")
         expect(panel).to_have_attribute("role", "region")
-        expect(panel).to_have_accessible_name("Weekdays not captured")
+        expect(panel).to_have_accessible_name("Weekdays with no archived close")
         self.page.keyboard.press("Tab")
         expect(panel).to_be_focused()
         self.page.keyboard.press("Escape")
@@ -4435,7 +4664,7 @@ class DashboardSmokeTests(unittest.TestCase):
         # A click inside keeps it open; one elsewhere closes it.
         summary.click()
         expect(list_).to_be_visible()
-        coverage.locator(".history-coverage-list p").click()
+        coverage.locator(".history-coverage-list p").first.click()
         expect(list_).to_be_visible()
         self.page.locator(".market-rail-label").click()
         expect(list_).to_be_hidden()
@@ -4446,7 +4675,9 @@ class DashboardSmokeTests(unittest.TestCase):
         self.serve_history_index(["2026-10-05", "2026-10-09", "2026-10-14"])
         self.open_dashboard()
         coverage = self.coverage()
-        expect(coverage).to_contain_text("3 closes since 05 Oct 2026 · 5 weekdays not captured")
+        expect(coverage).to_contain_text(
+            "3 closes since 05 Oct 2026 · 5 trading days not captured"
+        )
         coverage.locator("summary").click()
         self.assertEqual(
             self.coverage_gaps(),
@@ -4463,8 +4694,8 @@ class DashboardSmokeTests(unittest.TestCase):
         for days, text in (
             # Thu, Fri and the next Mon: the weekend between is not missing.
             (["2026-10-01", "2026-10-02", "2026-10-05"],
-             "3 closes since 01 Oct 2026 · no weekday missing"),
-            (["2026-10-06"], "1 close since 06 Oct 2026 · no weekday missing"),
+             "3 closes since 01 Oct 2026 · no trading day missing"),
+            (["2026-10-06"], "1 close since 06 Oct 2026 · no trading day missing"),
         ):
             with self.subTest(days=days):
                 self.reopen_at(FIXTURE_DAY_TIME)
@@ -4492,14 +4723,19 @@ class DashboardSmokeTests(unittest.TestCase):
     def test_coverage_of_the_fixture_archive(self):
         missing = self.expected_uncaptured(list(HISTORY_FIXTURE))
         self.open_dashboard()
+        # 15 Jul 2026, Democracy and National Unity Day, held no session.
         expect(self.coverage()).to_contain_text(
-            f"5 closes since 07 Jul 2026 · {len(missing)} weekdays not captured"
+            f"5 closes since 07 Jul 2026 · {len(missing) - 1} trading days not captured"
         )
         self.coverage().locator("summary").click()
         gaps = self.coverage_gaps()
         self.assertEqual(len(gaps), len(missing))
         self.assertEqual(gaps[0], "Wed 08 Jul 2026: no capture")
-        self.assertEqual(gaps[-1], "Fri 02 Oct 2026: no capture")
+        self.assertEqual(gaps[-2], "Fri 02 Oct 2026: no capture")
+        self.assertEqual(
+            gaps[-1], "Wed 15 Jul 2026: market holiday (Democracy and National Unity Day)"
+        )
+        self.assertNotIn("Wed 15 Jul 2026: no capture", gaps)
         self.assertNotIn("Sat", " ".join(gaps))
         self.assertNotIn("Sun", " ".join(gaps))
 
@@ -4517,7 +4753,7 @@ class DashboardSmokeTests(unittest.TestCase):
         missing = self.expected_uncaptured(before)
         coverage = self.coverage()
         expect(coverage).to_contain_text(
-            f"4 closes since 07 Jul 2026 · {len(missing)} weekdays not captured"
+            f"4 closes since 07 Jul 2026 · {len(missing) - 1} trading days not captured"
         )
         coverage.locator("summary").click()
         self.assertIn("Mon 05 Oct 2026: no capture", self.coverage_gaps())
@@ -4527,11 +4763,11 @@ class DashboardSmokeTests(unittest.TestCase):
         control["mode"] = "pass"
         self.page.clock.run_for("10:30")
         expect(coverage).to_contain_text(
-            f"5 closes since 07 Jul 2026 · {len(missing) - 1} weekdays not captured"
+            f"5 closes since 07 Jul 2026 · {len(missing) - 2} trading days not captured"
         )
         # The open disclosure stays open and focused, without the newly
         # archived day.
-        expect(coverage.locator("ul")).to_be_visible()
+        expect(coverage.locator(".history-coverage-list")).to_be_visible()
         expect(coverage.locator("summary")).to_be_focused()
         self.assertNotIn("Mon 05 Oct 2026: no capture", self.coverage_gaps())
         self.assertEqual(len(self.coverage_gaps()), len(missing) - 1)
@@ -4555,7 +4791,7 @@ class DashboardSmokeTests(unittest.TestCase):
                         self.open_dashboard()
                     coverage = self.coverage()
                     coverage.locator("summary").click()
-                    expect(coverage.locator("ul")).to_be_visible()
+                    expect(coverage.locator(".history-coverage-list")).to_be_visible()
                     self.assert_no_sideways_scroll()
                     band = self.page.locator("#view-panel").bounding_box()
                     box = coverage.bounding_box()
@@ -7889,6 +8125,44 @@ class RealArchiveSmokeTests(unittest.TestCase):
                     ).filter(has_text=FORMATTED_NUMBER)
                     expect(priced.first).to_be_visible()
                     self.assertEqual(self.errors, [], "page logged errors")
+
+    def test_coverage_tells_market_holidays_from_missed_captures(self):
+        # The page's split must match the updater's calendar for every gap in
+        # the real archive: holidays apart, only trading days not captured.
+        from scripts.market_calendar import public_holiday_names
+
+        days = sorted(self.days)
+        first, last = date.fromisoformat(days[0]), date.fromisoformat(days[-1])
+        missed, holidays = [], []
+        day = first + timedelta(days=1)
+        while day < last:
+            if day.weekday() < 5 and day.isoformat() not in self.days:
+                label = day.strftime("%a %d %b %Y").replace(" Sep ", " Sept ")
+                name = public_holiday_names(day.year).get(day)
+                if name:
+                    holidays.append(f"{label}: market holiday ({name})")
+                else:
+                    missed.append(f"{label}: no capture")
+            day += timedelta(days=1)
+        self.page.goto(self.base_url)
+        coverage = self.page.locator("#history-coverage")
+        closes = f"{len(days)} close{'' if len(days) == 1 else 's'} since "
+        if not missed and not holidays:
+            expect(coverage).to_contain_text(closes)
+            expect(coverage).to_contain_text("no trading day missing")
+            return
+        summary = coverage.locator("summary")
+        expect(summary).to_have_text(
+            f"{len(missed)} trading day{'' if len(missed) == 1 else 's'} not captured"
+            if missed else
+            f"no trading day missing ({len(holidays)} market "
+            f"holiday{'' if len(holidays) == 1 else 's'})"
+        )
+        summary.click()
+        self.assertEqual(
+            coverage.locator("#history-coverage-gaps li").all_inner_texts(), missed + holidays
+        )
+        self.assertEqual(self.errors, [], "page logged errors")
 
     def test_every_archived_close_counts_from_its_own_session(self):
         # A legacy close published counted from the next day is recounted and

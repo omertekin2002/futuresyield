@@ -34,6 +34,17 @@ def public_holidays(year: int) -> frozenset[date]:
     )
 
 
+def public_holiday_names(year: int) -> dict[date, str]:
+    """Return each of `public_holidays(year)` with its English name.
+
+    Two holidays on one day share it, their names joined by "; ".
+    """
+    names = holidays.country_holidays(
+        "TR", years=year, observed=False, categories=PUBLIC, language="en_US"
+    )
+    return dict(sorted(names.items()))
+
+
 @lru_cache(maxsize=None)
 def half_days(year: int) -> frozenset[date]:
     """Return Türkiye half-day official holidays, when VİOP closes at midday."""

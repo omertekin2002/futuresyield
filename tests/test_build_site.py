@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 HISTORY = ROOT / "_site" / "data" / "history"
+CALENDAR = ROOT / "_site" / "data" / "calendar.json"
 INDEX = ROOT / "_site" / "index.html"
 CLOSE = (ROOT / "tests" / "fixtures" / "market.json").read_text(encoding="utf-8")
 
@@ -179,6 +180,34 @@ class BuildSiteHistoryTests(unittest.TestCase):
             result = build(source, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Archived close 2026-10-07 could not be read", result.stderr)
+
+
+class BuildSiteCalendarTests(unittest.TestCase):
+    def calendar(self):
+        return json.loads(CALENDAR.read_text(encoding="utf-8"))
+
+    def test_ships_the_market_closures_without_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build(Path(tmp) / "missing")
+        calendar = self.calendar()
+        dates = [entry["date"] for entry in calendar["closures"]]
+        self.assertIn("2026-10-29", dates)
+        for day in ("2026-10-28", "2026-10-31", "2026-12-02", "2026-12-03"):
+            with self.subTest(day=day):
+                self.assertNotIn(day, dates)
+
+    def test_covers_every_year_from_the_earliest_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            manifest = {"schema_version": 1, "days": [{"date": "2025-10-28"}]}
+            (source / "index.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (source / "2025-10-28.json").write_text(CLOSE, encoding="utf-8")
+            build(source)
+        calendar = self.calendar()
+        self.assertEqual(calendar["first_day"], "2025-01-01")
+        self.assertIn(
+            {"date": "2025-10-29", "name": "Republic Day"}, calendar["closures"]
+        )
 
 
 if __name__ == "__main__":
