@@ -1171,6 +1171,13 @@ canvas:focus-visible {
   stroke: var(--ink);
   stroke-width: 1.5;
 }
+.unknown-swatch {
+  margin-right: 6px;
+  vertical-align: -2px;
+  fill: var(--paper);
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
 .stale-swatch {
   display: inline-block;
   flex: none;

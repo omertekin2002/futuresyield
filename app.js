@@ -541,6 +541,8 @@ function lastTrades(contracts, generatedAt) {
 }
 
 const STALE_DESCRIPTION = ", last traded before the market’s latest quote day";
+// What the board's "—" means, for screen readers.
+const NO_TRADE_TIME_DESCRIPTION = ", the quote carried no trade time";
 
 // A contract with fewer than this many days left, after any recount, is near
 // expiry. Its yields annualize the premium over only a few days, so the hours
@@ -579,6 +581,7 @@ function nearExpiryTagNode(description) {
 // The tooltip line for a contract of the day on screen.
 function lastTradeLine(contract) {
   const trade = lastTrades(state.data.contracts, state.snapshot.generated_at).get(contract);
+  if (!trade.time) return { text: "No last trade time" };
   return { text: `Last trade ${trade.text}${trade.stale ? " · stale" : ""}` };
 }
 
@@ -857,7 +860,7 @@ function renderRows(contracts) {
     const trade = trades.get(contract);
     const staleTag = trade.stale
       ? ` <span class="stale-tag">stale<span class="sr-only">${STALE_DESCRIPTION}</span></span>`
-      : "";
+      : trade.time ? "" : `<span class="sr-only">${NO_TRADE_TIME_DESCRIPTION}</span>`;
 
     const key = maturityKey(contract);
     const selected = key === state.selectedKey;
@@ -2996,6 +2999,24 @@ function staleCountText(staleCount, total) {
     "last traded before the latest quote day.";
 }
 
+// The plotted contracts of the day on screen whose quote carried no usable
+// last-trade time, by the same rule: no time, or the old generated_at
+// stand-in. They are never stale. Comparison points are never in it.
+function timeUnknownContracts(contracts) {
+  const trades = lastTrades(state.data.contracts, state.snapshot.generated_at);
+  return new Set(contracts.filter((contract) => {
+    const trade = trades.get(contract);
+    return Boolean(trade) && !trade.time;
+  }));
+}
+
+function timeUnknownCountText(count, total) {
+  const one = count === 1;
+  return `${count} of ${total} ${total === 1 ? "maturity" : "maturities"} ` +
+    `${one ? "has" : "have"} no last-trade time; ` +
+    `${one ? "its price" : "their prices"} may be from an earlier day.`;
+}
+
 // What the key says about near-expiry points: how many, and, unless every
 // point is near expiry, that they are left out of the scale and summaries.
 function nearCountText(nearCount, allNear) {
@@ -3008,10 +3029,12 @@ function nearCountText(nearCount, allNear) {
       "yield nor the average. An arrow marks a value off the scale.";
 }
 
-// The key under a chart, shown only when the day on screen plots a stale or
-// a near-expiry point.
-function renderChartKey(key, staleCount, total, { near = 0, allNear = false } = {}) {
-  key.hidden = !staleCount && !near;
+// The key under a chart, shown only when the day on screen plots a stale,
+// a time-unknown or a near-expiry point.
+function renderChartKey(
+  key, staleCount, total, { near = 0, allNear = false, timeUnknown = 0 } = {},
+) {
+  key.hidden = !staleCount && !near && !timeUnknown;
   if (key.hidden) return;
   const entries = [];
   if (staleCount) {
@@ -3021,6 +3044,24 @@ function renderChartKey(key, staleCount, total, { near = 0, allNear = false } = 
     const name = document.createElement("strong");
     name.textContent = "Stale:";
     entries.push(swatch, name, ` ${staleCountText(staleCount, total)}`);
+  }
+  if (timeUnknown) {
+    const entry = document.createElement("span");
+    entry.className = "chart-key-entry";
+    entry.dataset.keyEntry = "time-unknown";
+    // Drawn like the canvas's hollow, dashed point with a cross.
+    const swatch = svgNode("svg", {
+      class: "unknown-swatch", width: 14, height: 14, viewBox: "0 0 14 14", "aria-hidden": "true",
+    });
+    swatch.append(
+      svgNode("circle", { cx: 7, cy: 7, r: 5.5, "stroke-dasharray": "3.5 2" }),
+      svgNode("path", { d: "M 4.8 4.8 L 9.2 9.2 M 9.2 4.8 L 4.8 9.2" }),
+    );
+    const name = document.createElement("strong");
+    name.textContent = "Time unknown:";
+    entry.append(swatch, name, ` ${timeUnknownCountText(timeUnknown, total)}`);
+    if (entries.length) entries.push(" ");
+    entries.push(entry);
   }
   if (near) {
     const entry = document.createElement("span");
@@ -3040,26 +3081,56 @@ function renderChartKey(key, staleCount, total, { near = 0, allNear = false } = 
   key.replaceChildren(...entries);
 }
 
-// A round point marker. A stale one is hollow with a dotted outline and at
-// least 5.5px across, so it differs in more than colour; the line still
-// passes through it. Points without a trade time are drawn normally.
-function drawPointMarker(context, { x, y }, { radius, filled, lineWidth = 2, stale = false }) {
+// The outline dash of a stale (dotted) or time-unknown (dashed) marker.
+const STALE_DASH = [2.5, 2.5];
+const TIME_UNKNOWN_DASH = [4, 2.5];
+
+// The small solid cross inside a time-unknown marker.
+function drawUnknownCross(context, x, y, size) {
   context.save();
   context.beginPath();
-  context.arc(x, y, stale ? Math.max(radius, 5.5) : radius, 0, Math.PI * 2);
-  context.fillStyle = filled && !stale ? "#000000" : "#ffffff";
-  context.fill();
+  context.moveTo(x - size, y - size);
+  context.lineTo(x + size, y + size);
+  context.moveTo(x + size, y - size);
+  context.lineTo(x - size, y + size);
   context.strokeStyle = "#000000";
-  context.lineWidth = lineWidth;
-  if (stale) context.setLineDash([2.5, 2.5]);
+  context.lineWidth = 1.5;
   context.stroke();
   context.restore();
 }
 
+// A round point marker. A stale one is hollow with a dotted outline and at
+// least 5.5px across, so it differs in more than colour; the line still
+// passes through it. A point without a trade time is just as large and
+// hollow, with a dashed outline and a cross inside: its price may be from
+// an earlier day.
+function drawPointMarker(
+  context, { x, y }, { radius, filled, lineWidth = 2, stale = false, timeUnknown = false },
+) {
+  const hollow = stale || timeUnknown;
+  const size = hollow ? Math.max(radius, 5.5) : radius;
+  context.save();
+  context.beginPath();
+  context.arc(x, y, size, 0, Math.PI * 2);
+  context.fillStyle = filled && !hollow ? "#000000" : "#ffffff";
+  context.fill();
+  context.strokeStyle = "#000000";
+  context.lineWidth = lineWidth;
+  if (stale) context.setLineDash(STALE_DASH);
+  else if (timeUnknown) context.setLineDash(TIME_UNKNOWN_DASH);
+  context.stroke();
+  context.restore();
+  if (timeUnknown) drawUnknownCross(context, x, y, size * 0.5);
+}
+
 // A near-expiry point: an upward triangle, so it differs from the round
-// markers in shape, not only in colour. Filled and stale follow the round
-// marker's rules.
-function drawNearExpiryMarker(context, { x, y }, { radius, filled, lineWidth = 2, stale = false }) {
+// markers in shape, not only in colour. Filled, stale and time unknown follow
+// the round marker's rules, so a time-unknown one keeps its triangle and
+// gains the dashed outline and cross.
+function drawNearExpiryMarker(
+  context, { x, y }, { radius, filled, lineWidth = 2, stale = false, timeUnknown = false },
+) {
+  const hollow = stale || timeUnknown;
   const size = Math.max(radius, 5) + 1.5;
   context.save();
   context.beginPath();
@@ -3067,13 +3138,15 @@ function drawNearExpiryMarker(context, { x, y }, { radius, filled, lineWidth = 2
   context.lineTo(x + size, y + size * 0.8);
   context.lineTo(x - size, y + size * 0.8);
   context.closePath();
-  context.fillStyle = filled && !stale ? "#000000" : "#ffffff";
+  context.fillStyle = filled && !hollow ? "#000000" : "#ffffff";
   context.fill();
   context.strokeStyle = "#000000";
   context.lineWidth = lineWidth;
-  if (stale) context.setLineDash([2.5, 2.5]);
+  if (stale) context.setLineDash(STALE_DASH);
+  else if (timeUnknown) context.setLineDash(TIME_UNKNOWN_DASH);
   context.stroke();
   context.restore();
+  if (timeUnknown) drawUnknownCross(context, x, y + size * 0.2, size * 0.35);
 }
 
 // A point drawn at the plot's edge because its value is off the scale: a
@@ -3195,7 +3268,8 @@ function renderChart() {
   }
   elements.curveEmpty.hidden = true;
   const stale = staleContracts(current.map((point) => point.contract));
-  renderChartKey(elements.curveKey, stale.size, current.length);
+  const unknown = timeUnknownContracts(current.map((point) => point.contract));
+  renderChartKey(elements.curveKey, stale.size, current.length, { timeUnknown: unknown.size });
   const bounds = canvas.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
 
@@ -3279,6 +3353,7 @@ function renderChart() {
       radius: index === 0 ? 5 : 3.5,
       filled: index === 0,
       stale: stale.has(point.contract),
+      timeUnknown: unknown.has(point.contract),
     });
   });
   drawSelectionMarker(context, selectedPoint);
@@ -3290,13 +3365,18 @@ function renderChart() {
     y: yAt((slot.current ?? slot.compare).value),
     isSelected: slot.key === selectedPoint?.key,
     stale: Boolean(slot.current && stale.has(slot.current.contract)),
+    timeUnknown: Boolean(slot.current && unknown.has(slot.current.contract)),
   }));
   const staleNote = stale.size ? ` ${staleCountText(stale.size, current.length)}` : "";
+  const unknownNote = unknown.size
+    ? ` ${timeUnknownCountText(unknown.size, current.length)}`
+    : "";
   canvas.setAttribute(
     "aria-label",
     `${state.data.pair} futures price curve across ${current.length} maturities, ` +
     `from ${formatPrice(current[0].value)} to ` +
-    `${formatPrice(current.at(-1).value)} ${state.data.spot_unit}.${staleNote}${comparisonNote()}`,
+    `${formatPrice(current.at(-1).value)} ${state.data.spot_unit}.` +
+    `${staleNote}${unknownNote}${comparisonNote()}`,
   );
 }
 
@@ -3334,6 +3414,7 @@ function renderYieldChart() {
   }
   elements.yieldEmpty.hidden = true;
   const stale = staleContracts(contracts.map((point) => point.contract));
+  const unknown = timeUnknownContracts(contracts.map((point) => point.contract));
   // Near-expiry maturities are drawn and tagged, but while another maturity
   // has a yield they set neither the scale, the highest yield nor the average.
   const near = new Set(
@@ -3342,7 +3423,9 @@ function renderYieldChart() {
   const summarized = contracts.filter((point) => !near.has(point.contract));
   const allNear = !summarized.length;
   if (allNear) summarized.push(...contracts);
-  renderChartKey(elements.yieldKey, stale.size, contracts.length, { near: near.size, allNear });
+  renderChartKey(elements.yieldKey, stale.size, contracts.length, {
+    near: near.size, allNear, timeUnknown: unknown.size,
+  });
   const bounds = canvas.getBoundingClientRect();
   if (!bounds.width || !bounds.height) {
     state.yieldChartPoints = [];
@@ -3468,6 +3551,7 @@ function renderYieldChart() {
       filled: isPeak || index === 0,
       lineWidth: isPeak ? 3 : 2,
       stale: stale.has(point.contract),
+      timeUnknown: unknown.has(point.contract),
     };
     if (point.nearExpiry) drawNearExpiryMarker(context, point, marker);
     else drawPointMarker(context, point, marker);
@@ -3495,6 +3579,7 @@ function renderYieldChart() {
       isPeak: slot.key === peak.key,
       isSelected: slot.key === selectedPoint?.key,
       stale: Boolean(slot.current && stale.has(slot.current.contract)),
+      timeUnknown: Boolean(slot.current && unknown.has(slot.current.contract)),
       nearExpiry: Boolean(current?.nearExpiry),
       offScale: current?.offScale ?? null,
       compareNearExpiry: Boolean(compare?.nearExpiry),
@@ -3503,9 +3588,11 @@ function renderYieldChart() {
   });
 
   const peakStale = stale.has(peak.contract);
+  const peakUnknown = unknown.has(peak.contract);
   const peakTag = `HIGHEST ${settings.label.toUpperCase()} · ${formatYield(peak.value)}` +
     (peakStale ? " · STALE" : "") +
-    (peak.nearExpiry ? " · NEAR EXPIRY" : "");
+    (peak.nearExpiry ? " · NEAR EXPIRY" : "") +
+    (peakUnknown ? " · TIME UNKNOWN" : "");
   context.font = '700 11px Helvetica, Arial, sans-serif';
   const peakTagWidth = context.measureText(peakTag).width + 18;
   const peakTagX = Math.min(
@@ -3541,7 +3628,11 @@ function renderYieldChart() {
   const peakText =
     `Highest ${settings.label.toLowerCase()} yield is ${formatYield(peak.value)} at ` +
     `${peak.contract.label}` +
-    (peakStale ? ", which is stale: it last traded before the latest quote day." : ".");
+    (peakStale
+      ? ", which is stale: it last traded before the latest quote day."
+      : peakUnknown
+        ? ", whose last-trade time is unknown: its price may be from an earlier day."
+        : ".");
   const nearPoints = currentPoints.filter((point) => point.nearExpiry);
   const nearNote = allNear
     ? ` Every maturity with a yield is near expiry, with fewer than ${NEAR_EXPIRY_DAYS} ` +
@@ -3556,6 +3647,9 @@ function renderYieldChart() {
     `${peakText} ${settings.label} net yield ranges from ` +
     `${formatYield(Math.min(...values))} to ${formatYield(Math.max(...values))}.${nearNote}`;
   const staleNote = stale.size ? ` ${staleCountText(stale.size, contracts.length)}` : "";
+  const unknownNote = unknown.size
+    ? ` ${timeUnknownCountText(unknown.size, contracts.length)}`
+    : "";
   const offScale = nearPoints.filter((point) => point.offScale);
   const offScaleNote = offScale.length
     ? ` ${offScale.map((point) =>
@@ -3565,7 +3659,7 @@ function renderYieldChart() {
   canvas.setAttribute(
     "aria-label",
     `${settings.label} compounded ${state.data.pair} futures net yield by maturity. ` +
-    `${peakText}${nearNote}${offScaleNote}${staleNote}${comparisonNote()}`,
+    `${peakText}${nearNote}${offScaleNote}${staleNote}${unknownNote}${comparisonNote()}`,
   );
 }
 
