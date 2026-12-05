@@ -5,6 +5,9 @@ const HISTORY_URL = "data/history";
 const HISTORY_DATE = /^\d{4}-\d{2}-\d{2}$/;
 // The per-market History file scripts/build_history_series.py writes.
 const HISTORY_BUNDLE_SCHEMA_VERSION = 1;
+// The weekdays VİOP held no session, which scripts/build_calendar.py writes.
+const CALENDAR_URL = "data/calendar.json";
+const CALENDAR_SCHEMA_VERSION = 1;
 // A maturity in a shared link: its month, as maturityKey() gives it.
 const MATURITY_MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -149,6 +152,12 @@ const state = {
   historyIndexReadAt: null,
   historyIndexFailed: false,
   historyIndexRequest: null,
+  // The VİOP calendar the archive's gaps are told apart with, as
+  // { firstDay, lastDay, closures: Map(ISO date -> holiday name) }, or null
+  // until it loads; and its read in flight, or null. Without it every gap
+  // says it may have been a holiday or a missed capture.
+  calendar: null,
+  calendarRequest: null,
   // The close and comparison a link asked for while the history index had
   // never been read, as { date, compare } with either null, kept until a
   // read can settle them; null when nothing waits. linkRequestId counts the
@@ -356,12 +365,31 @@ function formatPercent(value) {
   return hasNumber(value) ? `${percentFormat.format(value)}%` : "—";
 }
 
+// The spot a contract that last traded well before its market's spot was
+// priced against: the 15-minute bar that holds its own last trade, as the
+// updater recorded it in spot_at_trade. Null for a contract priced against
+// its market's spot, which includes every close archived before the rule.
+function ownSpot(contract) {
+  const own = contract?.spot_at_trade;
+  return own && hasNumber(own.last) && own.last > 0 && typeof own.updated_at === "string" &&
+    !Number.isNaN(Date.parse(own.updated_at))
+    ? own
+    : null;
+}
+
+// The spot rate a contract's premium and yields divide by: its own, or its
+// market's.
+function contractSpot(contract, market = state.data) {
+  return ownSpot(contract)?.last ?? market?.spot?.last;
+}
+
 // The gross daily factor a contract's yields compound: the snapshot's own, or
-// the updater's rule applied to its price, spot and days left.
+// the updater's rule applied to its price, spot and days left. A contract
+// with its own spot always divides by that, whatever market spot is passed.
 function yieldFactor(contract, spot = state.data?.spot?.last) {
   return hasNumber(contract.daily_yield_factor)
     ? contract.daily_yield_factor
-    : dailyYieldFactor(contract.last, spot, contract.days_to_maturity);
+    : dailyYieldFactor(contract.last, ownSpot(contract)?.last ?? spot, contract.days_to_maturity);
 }
 
 function yieldValue(contract, period = state.yieldPeriod, spot = state.data?.spot?.last) {
@@ -513,6 +541,8 @@ function lastTrades(contracts, generatedAt) {
 }
 
 const STALE_DESCRIPTION = ", last traded before the market’s latest quote day";
+// What the board's "—" means, for screen readers.
+const NO_TRADE_TIME_DESCRIPTION = ", the quote carried no trade time";
 
 // A contract with fewer than this many days left, after any recount, is near
 // expiry. Its yields annualize the premium over only a few days, so the hours
@@ -551,6 +581,7 @@ function nearExpiryTagNode(description) {
 // The tooltip line for a contract of the day on screen.
 function lastTradeLine(contract) {
   const trade = lastTrades(state.data.contracts, state.snapshot.generated_at).get(contract);
+  if (!trade.time) return { text: "No last trade time" };
   return { text: `Last trade ${trade.text}${trade.stale ? " · stale" : ""}` };
 }
 
@@ -627,7 +658,9 @@ function recountSnapshot(snapshot, day) {
     market.contracts = market.contracts
       .map((contract) => {
         const days = daysUntil(day, contract.maturity_date);
-        const factor = dailyYieldFactor(contract.last, spot, days);
+        // A contract priced against its own trade's spot keeps that spot; the
+        // carry projection below stays on the market's.
+        const factor = dailyYieldFactor(contract.last, contractSpot(contract, market), days);
         const expectedSpot = hasNumber(market.contract_size)
           ? projectedSpot(spot, trendFactor, days)
           : null;
@@ -827,7 +860,7 @@ function renderRows(contracts) {
     const trade = trades.get(contract);
     const staleTag = trade.stale
       ? ` <span class="stale-tag">stale<span class="sr-only">${STALE_DESCRIPTION}</span></span>`
-      : "";
+      : trade.time ? "" : `<span class="sr-only">${NO_TRADE_TIME_DESCRIPTION}</span>`;
 
     const key = maturityKey(contract);
     const selected = key === state.selectedKey;
@@ -1233,7 +1266,9 @@ function spotLateTagNode(lag) {
 // A History row's spot lag: spotLag for a close where the contract has a
 // price, so its premium and yield rest on that spot, else null.
 function historySpotLag(row) {
-  return row.state === "listed" && hasNumber(row.contract?.last) ? spotLag(row.market) : null;
+  return row.state === "listed" && hasNumber(row.contract?.last) && !ownSpot(row.contract)
+    ? spotLag(row.market)
+    : null;
 }
 
 // The History note's sentence on spot timing, or "" unless the rows with a
@@ -1244,7 +1279,7 @@ function historySpotTimingNote(rows) {
   const kinds = new Set(
     rows
       .filter((row) => row.state === "listed" && hasNumber(row.contract?.last))
-      .map((row) => spotTiming(row.market).kind),
+      .map((row) => contractSpotTiming(row.contract, row.market).kind),
   );
   kinds.delete("unknown");
   if (!kinds.has("after") || kinds.size < 2) return "";
@@ -1305,6 +1340,41 @@ function spotTimingDiffers(now, then) {
   return Math.abs(now.minutes - then.minutes) * 60000 > SPOT_BAR_MS;
 }
 
+// A contract's last trade time, or NaN without one.
+function contractTradeTime(contract) {
+  return typeof contract?.updated_at === "string" ? Date.parse(contract.updated_at) : NaN;
+}
+
+// "Spot 66.10 from the 12:00 TRT bar, matched to this contract's last trade
+// at 12:08 (the market spot in the header, 66.25, is from 18:00).", or "" for
+// a contract priced against its market's spot.
+function ownSpotNote(contract, market) {
+  const own = ownSpot(contract);
+  if (!own) return "";
+  const barTime = Date.parse(own.updated_at);
+  const trade = contractTradeTime(contract);
+  const marketTime = typeof market?.spot?.updated_at === "string"
+    ? Date.parse(market.spot.updated_at)
+    : NaN;
+  return `Spot ${formatPrice(own.last)} from the ${tradeTimeFormat.format(barTime)} TRT bar` +
+    (Number.isNaN(trade)
+      ? ", matched to this contract's last trade"
+      : `, matched to this contract's last trade at ${clockBeside(trade, barTime)}`) +
+    ` (the market spot in the header, ${formatPrice(market?.spot?.last)}, is from ` +
+    (Number.isNaN(marketTime) ? "another time" : clockBeside(marketTime, barTime)) + ").";
+}
+
+// How the spot a contract was priced against was timed: matched to the
+// contract's own last trade when it has its own spot, else its market's.
+function contractSpotTiming(contract, market) {
+  const own = ownSpot(contract);
+  if (!own) return spotTiming(market);
+  const clock = contractTradeTime(contract);
+  return Number.isNaN(clock)
+    ? { kind: "unknown" }
+    : { kind: "matched", spotTime: Date.parse(own.updated_at), clock };
+}
+
 // Why a contract has no daily factor, and so no yield.
 function noYieldReason(contract, spot) {
   if (!hasNumber(contract.last)) return "No yield: the contract has no last price.";
@@ -1326,7 +1396,11 @@ function renderInspector(contract) {
     return;
   }
   const data = state.data;
-  const spot = data.spot.last;
+  // Premium and yields divide by the contract's own spot when it has one; the
+  // carry projection always starts from the market's.
+  const marketSpot = data.spot.last;
+  const own = ownSpot(contract);
+  const spot = contractSpot(contract, data);
   const days = contract.days_to_maturity;
   const price = formatPrice(contract.last);
   const trade = lastTrades(data.contracts, state.snapshot.generated_at).get(contract);
@@ -1368,14 +1442,25 @@ function renderInspector(contract) {
   const spotTime = formatSpotTime(data.spot);
   const synthetic = /^synthetic/i.test(data.spot.source ?? "");
   const aligned = spotAlignment(data.spot);
-  const lag = spotLag(data);
+  const lag = own ? null : spotLag(data);
+  const ownTrade = own ? contractTradeTime(contract) : NaN;
   fillInspectorList(elements.inspectorSpot, [
-    { key: "spot", term: "Spot", value: formatPrice(spot), detail: data.spot_unit },
+    {
+      key: "spot",
+      term: "Spot",
+      value: formatPrice(spot),
+      detail: own ? `${data.spot_unit}. ${ownSpotNote(contract, data)}` : data.spot_unit,
+    },
     {
       key: "spot-time",
       term: "Spot time",
-      value: spotTime,
-      detail: aligned
+      value: own ? formatSpotTime(own) : spotTime,
+      detail: own
+        ? Number.isNaN(ownTrade)
+          ? undefined
+          : `Matched to this contract's last trade at ` +
+            `${clockBeside(ownTrade, Date.parse(own.updated_at))} TRT`
+        : aligned
         ? `Matched to the futures' last trade at ${clockBeside(aligned.alignedTo, aligned.spotTime)} TRT`
         : lag
           ? `${formatMinutes(lag.minutes)} after the futures' last trade at ` +
@@ -1483,7 +1568,7 @@ function renderInspector(contract) {
       term: "Expected spot at maturity",
       value: formatPrice(expectedSpot),
       detail: hasNumber(expectedSpot) && hasNumber(trendFactor)
-        ? `${formatPrice(spot)} × ${formatFactor(trendFactor)}^${days}`
+        ? `${formatPrice(marketSpot)} × ${formatFactor(trendFactor)}^${days}`
         : noProjection,
     },
     {
@@ -1503,7 +1588,7 @@ function renderInspector(contract) {
 // One side of the comparison: a contract's inputs and the in-chart yield, as
 // its own snapshot gives them. Nothing missing is filled in.
 function comparisonSide(contract, market, generatedAt) {
-  const spot = market.spot?.last;
+  const spot = contractSpot(contract, market);
   return {
     contract,
     spot,
@@ -1697,8 +1782,8 @@ function renderInspectorComparison(contract) {
     {
       key: "spot-time",
       term: "Spot time",
-      current: { value: formatSpotTime(data.spot) },
-      compared: { value: formatSpotTime(market.spot) },
+      current: { value: formatSpotTime(ownSpot(contract) ?? data.spot) },
+      compared: { value: formatSpotTime(ownSpot(compared) ?? market.spot) },
     },
     {
       key: "premium",
@@ -1728,8 +1813,8 @@ function renderInspectorComparison(contract) {
 
   // When the two spots were taken differently against their futures' last
   // trade, say so: the values above stay as each close stored them.
-  const nowTiming = spotTiming(data);
-  const thenTiming = spotTiming(market);
+  const nowTiming = contractSpotTiming(contract, data);
+  const thenTiming = contractSpotTiming(compared, market);
   if (spotTimingDiffers(nowTiming, thenTiming)) {
     spotNote.hidden = false;
     spotNote.textContent =
@@ -1744,11 +1829,6 @@ function renderInspectorComparison(contract) {
 // including the day on screen, newest first. Later closes are left out.
 function historyDaysOnScreen(reference = referenceDate()) {
   return reference ? state.historyDays.filter((day) => day <= reference) : [];
-}
-
-// Weekdays strictly between two ISO dates, the earlier one first.
-function weekdaysBetween(earlier, later) {
-  return weekdayDatesBetween(earlier, later).length;
 }
 
 // The weekdays strictly between two ISO dates, oldest first.
@@ -1776,6 +1856,63 @@ function uncapturedWeekdays(days) {
   if (days.length < 2) return [];
   const archived = new Set(days);
   return weekdayDatesBetween(days[days.length - 1], days[0]).filter((day) => !archived.has(day));
+}
+
+// The calendar, if it covers every one of days (ISO dates), else null: a
+// gap is told apart only when the calendar can speak for all of it.
+function gapCalendar(days) {
+  const calendar = state.calendar;
+  if (!calendar) return null;
+  return days.every((day) => day >= calendar.firstDay && day <= calendar.lastDay)
+    ? calendar
+    : null;
+}
+
+// Weekdays with no archived close split by the calendar: market holidays,
+// when VİOP held no session, as { day, name }, and trading days with no
+// capture, each oldest first. Null when the calendar can't tell them apart.
+function splitGapDays(days) {
+  const calendar = gapCalendar(days);
+  if (!calendar) return null;
+  const holidays = [];
+  const missed = [];
+  days.forEach((day) => {
+    if (calendar.closures.has(day)) holidays.push({ day, name: calendar.closures.get(day) });
+    else missed.push(day);
+  });
+  return { holidays, missed };
+}
+
+// What a run of weekdays with no archived close was, as the History table
+// and chart say it: "No session on 1 weekday (Republic Day).", "No archived
+// close for 2 trading days (missed capture).", or both. Without the
+// calendar it never says which.
+function gapText(days) {
+  const split = splitGapDays(days);
+  if (!split) {
+    return `No archived close for ${countText(days.length, "weekday", "weekdays")} ` +
+      "(a holiday or a missed capture).";
+  }
+  const parts = [];
+  if (split.holidays.length) {
+    const names = [...new Set(split.holidays.map((holiday) => holiday.name))].join(", ");
+    parts.push(`No session on ${countText(split.holidays.length, "weekday", "weekdays")} (${names})`);
+  }
+  if (split.missed.length) {
+    const text = `archived close for ${countText(split.missed.length, "trading day", "trading days")} ` +
+      "(missed capture)";
+    parts.push(parts.length ? `no ${text}` : `No ${text}`);
+  }
+  return `${parts.join("; ")}.`;
+}
+
+// Which kind of gap days is, for styling: "holiday", "missed", "mixed", or
+// "unknown" without the calendar.
+function gapKind(days) {
+  const split = splitGapDays(days);
+  if (!split) return "unknown";
+  if (!split.missed.length) return "holiday";
+  return split.holidays.length ? "mixed" : "missed";
 }
 
 function countText(count, one, many) {
@@ -1979,18 +2116,17 @@ function historyRow(row) {
   return tr;
 }
 
-// A separator for weekdays with no archived close between two rows. It never
-// says which: the day may have been a holiday or a missed capture.
-function historyGapRow(weekdays) {
+// A separator for weekdays with no archived close between two rows, saying
+// which were market holidays and which missed captures (see gapText).
+function historyGapRow(days) {
   const tr = document.createElement("tr");
   tr.className = "history-gap";
   tr.dataset.state = "gap";
+  tr.dataset.gapKind = gapKind(days);
   const cell = document.createElement("td");
   cell.colSpan = 6;
   const text = document.createElement("span");
-  text.textContent =
-    `No archived close for ${countText(weekdays, "weekday", "weekdays")} ` +
-    "(a holiday or a missed capture).";
+  text.textContent = gapText(days);
   cell.append(text);
   tr.append(cell);
   return tr;
@@ -2119,8 +2255,8 @@ function renderInspectorHistory(contract) {
   rows.forEach((row, index) => {
     const previous = rows[index - 1];
     if (previous) {
-      const weekdays = weekdaysBetween(row.day, previous.day);
-      if (weekdays) body.push(historyGapRow(weekdays));
+      const days = weekdayDatesBetween(row.day, previous.day);
+      if (days.length) body.push(historyGapRow(days));
     }
     body.push(historyRow(row));
   });
@@ -2333,16 +2469,16 @@ function renderHistoryChart() {
   let segment = [];
   rows.forEach((row, index) => {
     const previous = rows[index - 1];
-    const weekdays = previous ? weekdaysBetween(previous.day, row.day) : 0;
+    const gapDays = previous ? weekdayDatesBetween(previous.day, row.day) : [];
+    const weekdays = gapDays.length;
     if (weekdays) {
       const band = svgNode("rect", {
         x: x(previous.day), y: bottom - HISTORY_STRIP,
         width: Math.max(1, x(row.day) - x(previous.day)), height: HISTORY_STRIP,
         fill: "url(#history-gap-hatch)", class: "history-gap", "data-gap": weekdays,
+        "data-gap-kind": gapKind(gapDays),
       });
-      band.append(svgNode("title", {},
-        `No archived close for ${countText(weekdays, "weekday", "weekdays")} ` +
-        "(a holiday or a missed capture)."));
+      band.append(svgNode("title", {}, gapText(gapDays)));
       gaps.append(band);
     }
     if (row.value === null || weekdays) {
@@ -2605,6 +2741,13 @@ function boardCsvColumns(data, { carry, compareDate, compareMarket }) {
     side("spot"),
     { name: "spot_unit", value: () => data.spot_unit },
     { name: "spot_time", value: () => isoTime(data.spot.updated_at), gap: () => "no spot time" },
+    // Set only when the contract was priced against the spot bar of its own
+    // last trade; the spot column is then that bar's close.
+    {
+      name: "contract_spot_time",
+      value: (row) => isoTime(ownSpot(row.now.contract)?.updated_at),
+      context: true,
+    },
     // Set only when the spot was matched to the futures' last trade.
     { name: "spot_aligned_to", value: () => spotAlignmentField("aligned_to"), context: true },
     // Set only when the spot was taken more than 15 minutes after the futures'
@@ -2724,9 +2867,13 @@ function boardCsv() {
       maturityKey(candidate) === maturityKey(contract)
     );
     const row = {
-      now: { contract, spot: data.spot.last, trade: trades.get(contract) },
+      now: { contract, spot: contractSpot(contract, data), trade: trades.get(contract) },
       then: compared
-        ? { contract: compared, spot: compareMarket.spot?.last, trade: compareTrades.get(compared) }
+        ? {
+          contract: compared,
+          spot: contractSpot(compared, compareMarket),
+          trade: compareTrades.get(compared),
+        }
         : null,
     };
     const values = columns.map((column) => {
@@ -2852,6 +2999,24 @@ function staleCountText(staleCount, total) {
     "last traded before the latest quote day.";
 }
 
+// The plotted contracts of the day on screen whose quote carried no usable
+// last-trade time, by the same rule: no time, or the old generated_at
+// stand-in. They are never stale. Comparison points are never in it.
+function timeUnknownContracts(contracts) {
+  const trades = lastTrades(state.data.contracts, state.snapshot.generated_at);
+  return new Set(contracts.filter((contract) => {
+    const trade = trades.get(contract);
+    return Boolean(trade) && !trade.time;
+  }));
+}
+
+function timeUnknownCountText(count, total) {
+  const one = count === 1;
+  return `${count} of ${total} ${total === 1 ? "maturity" : "maturities"} ` +
+    `${one ? "has" : "have"} no last-trade time; ` +
+    `${one ? "its price" : "their prices"} may be from an earlier day.`;
+}
+
 // What the key says about near-expiry points: how many, and, unless every
 // point is near expiry, that they are left out of the scale and summaries.
 function nearCountText(nearCount, allNear) {
@@ -2864,10 +3029,12 @@ function nearCountText(nearCount, allNear) {
       "yield nor the average. An arrow marks a value off the scale.";
 }
 
-// The key under a chart, shown only when the day on screen plots a stale or
-// a near-expiry point.
-function renderChartKey(key, staleCount, total, { near = 0, allNear = false } = {}) {
-  key.hidden = !staleCount && !near;
+// The key under a chart, shown only when the day on screen plots a stale,
+// a time-unknown or a near-expiry point.
+function renderChartKey(
+  key, staleCount, total, { near = 0, allNear = false, timeUnknown = 0 } = {},
+) {
+  key.hidden = !staleCount && !near && !timeUnknown;
   if (key.hidden) return;
   const entries = [];
   if (staleCount) {
@@ -2877,6 +3044,24 @@ function renderChartKey(key, staleCount, total, { near = 0, allNear = false } = 
     const name = document.createElement("strong");
     name.textContent = "Stale:";
     entries.push(swatch, name, ` ${staleCountText(staleCount, total)}`);
+  }
+  if (timeUnknown) {
+    const entry = document.createElement("span");
+    entry.className = "chart-key-entry";
+    entry.dataset.keyEntry = "time-unknown";
+    // Drawn like the canvas's hollow, dashed point with a cross.
+    const swatch = svgNode("svg", {
+      class: "unknown-swatch", width: 14, height: 14, viewBox: "0 0 14 14", "aria-hidden": "true",
+    });
+    swatch.append(
+      svgNode("circle", { cx: 7, cy: 7, r: 5.5, "stroke-dasharray": "3.5 2" }),
+      svgNode("path", { d: "M 4.8 4.8 L 9.2 9.2 M 9.2 4.8 L 4.8 9.2" }),
+    );
+    const name = document.createElement("strong");
+    name.textContent = "Time unknown:";
+    entry.append(swatch, name, ` ${timeUnknownCountText(timeUnknown, total)}`);
+    if (entries.length) entries.push(" ");
+    entries.push(entry);
   }
   if (near) {
     const entry = document.createElement("span");
@@ -2896,26 +3081,56 @@ function renderChartKey(key, staleCount, total, { near = 0, allNear = false } = 
   key.replaceChildren(...entries);
 }
 
-// A round point marker. A stale one is hollow with a dotted outline and at
-// least 5.5px across, so it differs in more than colour; the line still
-// passes through it. Points without a trade time are drawn normally.
-function drawPointMarker(context, { x, y }, { radius, filled, lineWidth = 2, stale = false }) {
+// The outline dash of a stale (dotted) or time-unknown (dashed) marker.
+const STALE_DASH = [2.5, 2.5];
+const TIME_UNKNOWN_DASH = [4, 2.5];
+
+// The small solid cross inside a time-unknown marker.
+function drawUnknownCross(context, x, y, size) {
   context.save();
   context.beginPath();
-  context.arc(x, y, stale ? Math.max(radius, 5.5) : radius, 0, Math.PI * 2);
-  context.fillStyle = filled && !stale ? "#000000" : "#ffffff";
-  context.fill();
+  context.moveTo(x - size, y - size);
+  context.lineTo(x + size, y + size);
+  context.moveTo(x + size, y - size);
+  context.lineTo(x - size, y + size);
   context.strokeStyle = "#000000";
-  context.lineWidth = lineWidth;
-  if (stale) context.setLineDash([2.5, 2.5]);
+  context.lineWidth = 1.5;
   context.stroke();
   context.restore();
 }
 
+// A round point marker. A stale one is hollow with a dotted outline and at
+// least 5.5px across, so it differs in more than colour; the line still
+// passes through it. A point without a trade time is just as large and
+// hollow, with a dashed outline and a cross inside: its price may be from
+// an earlier day.
+function drawPointMarker(
+  context, { x, y }, { radius, filled, lineWidth = 2, stale = false, timeUnknown = false },
+) {
+  const hollow = stale || timeUnknown;
+  const size = hollow ? Math.max(radius, 5.5) : radius;
+  context.save();
+  context.beginPath();
+  context.arc(x, y, size, 0, Math.PI * 2);
+  context.fillStyle = filled && !hollow ? "#000000" : "#ffffff";
+  context.fill();
+  context.strokeStyle = "#000000";
+  context.lineWidth = lineWidth;
+  if (stale) context.setLineDash(STALE_DASH);
+  else if (timeUnknown) context.setLineDash(TIME_UNKNOWN_DASH);
+  context.stroke();
+  context.restore();
+  if (timeUnknown) drawUnknownCross(context, x, y, size * 0.5);
+}
+
 // A near-expiry point: an upward triangle, so it differs from the round
-// markers in shape, not only in colour. Filled and stale follow the round
-// marker's rules.
-function drawNearExpiryMarker(context, { x, y }, { radius, filled, lineWidth = 2, stale = false }) {
+// markers in shape, not only in colour. Filled, stale and time unknown follow
+// the round marker's rules, so a time-unknown one keeps its triangle and
+// gains the dashed outline and cross.
+function drawNearExpiryMarker(
+  context, { x, y }, { radius, filled, lineWidth = 2, stale = false, timeUnknown = false },
+) {
+  const hollow = stale || timeUnknown;
   const size = Math.max(radius, 5) + 1.5;
   context.save();
   context.beginPath();
@@ -2923,13 +3138,15 @@ function drawNearExpiryMarker(context, { x, y }, { radius, filled, lineWidth = 2
   context.lineTo(x + size, y + size * 0.8);
   context.lineTo(x - size, y + size * 0.8);
   context.closePath();
-  context.fillStyle = filled && !stale ? "#000000" : "#ffffff";
+  context.fillStyle = filled && !hollow ? "#000000" : "#ffffff";
   context.fill();
   context.strokeStyle = "#000000";
   context.lineWidth = lineWidth;
-  if (stale) context.setLineDash([2.5, 2.5]);
+  if (stale) context.setLineDash(STALE_DASH);
+  else if (timeUnknown) context.setLineDash(TIME_UNKNOWN_DASH);
   context.stroke();
   context.restore();
+  if (timeUnknown) drawUnknownCross(context, x, y + size * 0.2, size * 0.35);
 }
 
 // A point drawn at the plot's edge because its value is off the scale: a
@@ -3051,7 +3268,8 @@ function renderChart() {
   }
   elements.curveEmpty.hidden = true;
   const stale = staleContracts(current.map((point) => point.contract));
-  renderChartKey(elements.curveKey, stale.size, current.length);
+  const unknown = timeUnknownContracts(current.map((point) => point.contract));
+  renderChartKey(elements.curveKey, stale.size, current.length, { timeUnknown: unknown.size });
   const bounds = canvas.getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
 
@@ -3135,6 +3353,7 @@ function renderChart() {
       radius: index === 0 ? 5 : 3.5,
       filled: index === 0,
       stale: stale.has(point.contract),
+      timeUnknown: unknown.has(point.contract),
     });
   });
   drawSelectionMarker(context, selectedPoint);
@@ -3146,13 +3365,18 @@ function renderChart() {
     y: yAt((slot.current ?? slot.compare).value),
     isSelected: slot.key === selectedPoint?.key,
     stale: Boolean(slot.current && stale.has(slot.current.contract)),
+    timeUnknown: Boolean(slot.current && unknown.has(slot.current.contract)),
   }));
   const staleNote = stale.size ? ` ${staleCountText(stale.size, current.length)}` : "";
+  const unknownNote = unknown.size
+    ? ` ${timeUnknownCountText(unknown.size, current.length)}`
+    : "";
   canvas.setAttribute(
     "aria-label",
     `${state.data.pair} futures price curve across ${current.length} maturities, ` +
     `from ${formatPrice(current[0].value)} to ` +
-    `${formatPrice(current.at(-1).value)} ${state.data.spot_unit}.${staleNote}${comparisonNote()}`,
+    `${formatPrice(current.at(-1).value)} ${state.data.spot_unit}.` +
+    `${staleNote}${unknownNote}${comparisonNote()}`,
   );
 }
 
@@ -3190,6 +3414,7 @@ function renderYieldChart() {
   }
   elements.yieldEmpty.hidden = true;
   const stale = staleContracts(contracts.map((point) => point.contract));
+  const unknown = timeUnknownContracts(contracts.map((point) => point.contract));
   // Near-expiry maturities are drawn and tagged, but while another maturity
   // has a yield they set neither the scale, the highest yield nor the average.
   const near = new Set(
@@ -3198,7 +3423,9 @@ function renderYieldChart() {
   const summarized = contracts.filter((point) => !near.has(point.contract));
   const allNear = !summarized.length;
   if (allNear) summarized.push(...contracts);
-  renderChartKey(elements.yieldKey, stale.size, contracts.length, { near: near.size, allNear });
+  renderChartKey(elements.yieldKey, stale.size, contracts.length, {
+    near: near.size, allNear, timeUnknown: unknown.size,
+  });
   const bounds = canvas.getBoundingClientRect();
   if (!bounds.width || !bounds.height) {
     state.yieldChartPoints = [];
@@ -3324,6 +3551,7 @@ function renderYieldChart() {
       filled: isPeak || index === 0,
       lineWidth: isPeak ? 3 : 2,
       stale: stale.has(point.contract),
+      timeUnknown: unknown.has(point.contract),
     };
     if (point.nearExpiry) drawNearExpiryMarker(context, point, marker);
     else drawPointMarker(context, point, marker);
@@ -3351,6 +3579,7 @@ function renderYieldChart() {
       isPeak: slot.key === peak.key,
       isSelected: slot.key === selectedPoint?.key,
       stale: Boolean(slot.current && stale.has(slot.current.contract)),
+      timeUnknown: Boolean(slot.current && unknown.has(slot.current.contract)),
       nearExpiry: Boolean(current?.nearExpiry),
       offScale: current?.offScale ?? null,
       compareNearExpiry: Boolean(compare?.nearExpiry),
@@ -3359,9 +3588,11 @@ function renderYieldChart() {
   });
 
   const peakStale = stale.has(peak.contract);
+  const peakUnknown = unknown.has(peak.contract);
   const peakTag = `HIGHEST ${settings.label.toUpperCase()} · ${formatYield(peak.value)}` +
     (peakStale ? " · STALE" : "") +
-    (peak.nearExpiry ? " · NEAR EXPIRY" : "");
+    (peak.nearExpiry ? " · NEAR EXPIRY" : "") +
+    (peakUnknown ? " · TIME UNKNOWN" : "");
   context.font = '700 11px Helvetica, Arial, sans-serif';
   const peakTagWidth = context.measureText(peakTag).width + 18;
   const peakTagX = Math.min(
@@ -3397,7 +3628,11 @@ function renderYieldChart() {
   const peakText =
     `Highest ${settings.label.toLowerCase()} yield is ${formatYield(peak.value)} at ` +
     `${peak.contract.label}` +
-    (peakStale ? ", which is stale: it last traded before the latest quote day." : ".");
+    (peakStale
+      ? ", which is stale: it last traded before the latest quote day."
+      : peakUnknown
+        ? ", whose last-trade time is unknown: its price may be from an earlier day."
+        : ".");
   const nearPoints = currentPoints.filter((point) => point.nearExpiry);
   const nearNote = allNear
     ? ` Every maturity with a yield is near expiry, with fewer than ${NEAR_EXPIRY_DAYS} ` +
@@ -3412,6 +3647,9 @@ function renderYieldChart() {
     `${peakText} ${settings.label} net yield ranges from ` +
     `${formatYield(Math.min(...values))} to ${formatYield(Math.max(...values))}.${nearNote}`;
   const staleNote = stale.size ? ` ${staleCountText(stale.size, contracts.length)}` : "";
+  const unknownNote = unknown.size
+    ? ` ${timeUnknownCountText(unknown.size, contracts.length)}`
+    : "";
   const offScale = nearPoints.filter((point) => point.offScale);
   const offScaleNote = offScale.length
     ? ` ${offScale.map((point) =>
@@ -3421,7 +3659,7 @@ function renderYieldChart() {
   canvas.setAttribute(
     "aria-label",
     `${settings.label} compounded ${state.data.pair} futures net yield by maturity. ` +
-    `${peakText}${nearNote}${offScaleNote}${staleNote}${comparisonNote()}`,
+    `${peakText}${nearNote}${offScaleNote}${staleNote}${unknownNote}${comparisonNote()}`,
   );
 }
 
@@ -3854,8 +4092,9 @@ function renderHistoryControl() {
 
 // How much the archive covers, beside the View menu: the number of closes
 // since the earliest, then the weekdays between the earliest and latest with
-// no close, listed in a disclosure. It reads only the history index and never
-// says why a day is missing.
+// no close, listed in a disclosure. With the VİOP calendar it counts only the
+// trading days not captured and lists the market holidays apart; without it,
+// it never says why a day is missing.
 function renderHistoryCoverage() {
   const container = elements.historyCoverage;
   const days = state.historyDays;
@@ -3870,14 +4109,15 @@ function renderHistoryCoverage() {
     `${countText(days.length, "close", "closes")} since ${formatDay(days[days.length - 1])}`;
   const separator = document.createTextNode(" · ");
   const missing = uncapturedWeekdays(days);
+  const split = splitGapDays(missing);
   if (!missing.length) {
     const none = document.createElement("span");
-    none.textContent = "no weekday missing";
+    none.textContent = split ? "no trading day missing" : "no weekday missing";
     container.replaceChildren(closes, separator, none);
     return;
   }
   // Keep the disclosure open, and keyboard focus on it, across a re-read of
-  // the index.
+  // the index or the calendar arriving.
   const previous = container.querySelector("details");
   const open = Boolean(previous?.open);
   const focused = Boolean(previous?.contains(document.activeElement));
@@ -3885,18 +4125,43 @@ function renderHistoryCoverage() {
   details.className = "history-coverage-gaps";
   details.id = "history-coverage-gaps";
   const summary = document.createElement("summary");
-  summary.textContent = `${countText(missing.length, "weekday", "weekdays")} not captured`;
-  const note = document.createElement("p");
-  note.textContent = "No archived close on these weekdays. Each may have been a public holiday or a missed capture.";
-  const list = document.createElement("ul");
-  list.append(...missing.map((day) => {
-    const item = document.createElement("li");
-    item.textContent = `${formatWeekday(day)}: no capture`;
-    return item;
-  }));
   const panel = document.createElement("div");
   panel.className = "history-coverage-list";
-  panel.append(note, list);
+  const group = (text, items) => {
+    const note = document.createElement("p");
+    note.textContent = text;
+    const list = document.createElement("ul");
+    list.append(...items.map((itemText) => {
+      const item = document.createElement("li");
+      item.textContent = itemText;
+      return item;
+    }));
+    panel.append(note, list);
+  };
+  if (!split) {
+    summary.textContent = `${countText(missing.length, "weekday", "weekdays")} not captured`;
+    group(
+      "No archived close on these weekdays. Each may have been a public holiday or a missed capture.",
+      missing.map((day) => `${formatWeekday(day)}: no capture`),
+    );
+  } else {
+    summary.textContent = split.missed.length
+      ? `${countText(split.missed.length, "trading day", "trading days")} not captured`
+      : `no trading day missing (${countText(split.holidays.length, "market holiday", "market holidays")})`;
+    if (split.missed.length) {
+      group(
+        "No archived close on these trading days.",
+        split.missed.map((day) => `${formatWeekday(day)}: no capture`),
+      );
+    }
+    if (split.holidays.length) {
+      group(
+        "Market holidays, when VİOP held no session.",
+        split.holidays.map(({ day, name }) => `${formatWeekday(day)}: market holiday (${name})`),
+      );
+    }
+  }
+  details.dataset.calendar = split ? "loaded" : "unavailable";
   details.append(summary, panel);
   details.addEventListener("toggle", () => syncCoverageScroll(details));
   container.replaceChildren(closes, separator, details);
@@ -3912,7 +4177,10 @@ function syncCoverageScroll(details) {
   if (details.open && panel.scrollHeight > panel.clientHeight) {
     panel.tabIndex = 0;
     panel.setAttribute("role", "region");
-    panel.setAttribute("aria-label", "Weekdays not captured");
+    panel.setAttribute(
+      "aria-label",
+      details.dataset.calendar === "loaded" ? "Weekdays with no archived close" : "Weekdays not captured",
+    );
   } else {
     panel.removeAttribute("tabindex");
     panel.removeAttribute("role");
@@ -3955,6 +4223,10 @@ function loadHistoryIndex() {
 }
 
 async function readHistoryIndex() {
+  // The calendar loads with the first read of the index, and again with a
+  // later one while it has never loaded. The index waits for it, so its
+  // closes are drawn with the gaps already told apart.
+  const calendar = state.calendar ? null : loadCalendar();
   let days;
   try {
     const response = await fetch(`${HISTORY_URL}/index.json?v=${Date.now()}`, {
@@ -3977,10 +4249,59 @@ async function readHistoryIndex() {
     state.historyIndexFailed = true;
     return;
   }
+  await calendar;
   state.historyIndexFailed = false;
   state.historyIndexReadAt = Date.now();
   setHistoryDays([...new Set(days)].sort().reverse());
   openPendingLink();
+}
+
+// Read the VİOP calendar, one read at a time. It never rejects: while it
+// can't be read, the archive's gaps keep saying "a holiday or a missed
+// capture", and the next read of the history index tries it again.
+function loadCalendar() {
+  state.calendarRequest ??= readCalendar().finally(() => {
+    state.calendarRequest = null;
+  });
+  return state.calendarRequest;
+}
+
+async function readCalendar() {
+  let calendar;
+  try {
+    const response = await fetch(CALENDAR_URL, { cache: "no-cache" });
+    if (!response.ok) throw new Error(`Market calendar returned ${response.status}`);
+    calendar = parseCalendar(await response.json());
+  } catch (error) {
+    console.warn(
+      "The market calendar is unavailable; archive gaps won't say which were holidays.",
+      error,
+    );
+    return;
+  }
+  state.calendar = calendar;
+  // Redraw what tells gaps apart, if it is already on screen.
+  renderHistoryCoverage();
+  if (state.snapshot) renderInspectorHistory(selectedContract());
+}
+
+// The calendar file as the page uses it; throws if it isn't one.
+function parseCalendar(data) {
+  const isDay = (value) => typeof value === "string" && HISTORY_DATE.test(value);
+  if (data?.schema_version !== CALENDAR_SCHEMA_VERSION) {
+    throw new Error(`Unsupported market calendar schema ${data?.schema_version}`);
+  }
+  if (!isDay(data.first_day) || !isDay(data.last_day) || !Array.isArray(data.closures)) {
+    throw new Error("Market calendar has no first_day, last_day or closures");
+  }
+  const closures = new Map();
+  data.closures.forEach((entry) => {
+    if (!isDay(entry?.date) || typeof entry.name !== "string" || !entry.name) {
+      throw new Error(`Market calendar has an invalid closure: ${JSON.stringify(entry)}`);
+    }
+    closures.set(entry.date, entry.name);
+  });
+  return { firstDay: data.first_day, lastDay: data.last_day, closures };
 }
 
 // Read the index again if the last read failed or is too old.

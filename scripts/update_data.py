@@ -753,6 +753,27 @@ def fetch_stream_quotes(symbols: list[str], timeout: float = 10.0) -> dict[str, 
     return quotes
 
 
+def spot_terms(
+    last: float | None, spot_last: float, days_left: int
+) -> dict[str, float | None]:
+    """A contract's premium and yields against one spot rate."""
+    premium_percent = ((last / spot_last) - 1) * 100 if last is not None else None
+    annualized_premium = (
+        premium_percent * 365 / days_left
+        if premium_percent is not None and days_left > 0
+        else None
+    )
+    yield_factor = daily_yield_factor(last, spot_last, days_left)
+    return {
+        "premium_percent": premium_percent,
+        "annualized_premium_percent": annualized_premium,
+        "daily_yield_factor": yield_factor,
+        "daily_yield_percent": compounded_yield_percent(yield_factor, 1),
+        "monthly_yield_percent": compounded_yield_percent(yield_factor, 30),
+        "annualized_yield_percent": compounded_yield_percent(yield_factor, 365),
+    }
+
+
 def normalize_contract(
     metadata: dict[str, Any],
     quote: dict[str, Any] | None,
@@ -782,13 +803,6 @@ def normalize_contract(
         change_percent = finite_number(table_row.get("change_percent"))
 
     days_left = (expiry - today).days
-    premium_percent = ((last / spot_last) - 1) * 100 if last is not None else None
-    annualized_premium = (
-        premium_percent * 365 / days_left
-        if premium_percent is not None and days_left > 0
-        else None
-    )
-    yield_factor = daily_yield_factor(last, spot_last, days_left)
     bid = finite_number(quote.get("bid"))
     expected_spot = (
         projected_spot(spot_last, trend_factor, days_left)
@@ -813,12 +827,7 @@ def normalize_contract(
         "ask": finite_number(quote.get("ask")),
         "volume": finite_number(quote.get("volume")),
         "turnover_try": finite_number(table_row.get("turnover_try")),
-        "premium_percent": premium_percent,
-        "annualized_premium_percent": annualized_premium,
-        "daily_yield_factor": yield_factor,
-        "daily_yield_percent": compounded_yield_percent(yield_factor, 1),
-        "monthly_yield_percent": compounded_yield_percent(yield_factor, 30),
-        "annualized_yield_percent": compounded_yield_percent(yield_factor, 365),
+        **spot_terms(last, spot_last, days_left),
         "expected_spot_at_maturity": expected_spot,
         "expected_short_profit_try": short_expected_profit(
             bid, expected_spot, market.contract_size
@@ -829,6 +838,61 @@ def normalize_contract(
         "status": "available" if last is not None else "unavailable",
         "source": source,
     }
+
+
+def price_at_own_trades(
+    market: MarketConfig,
+    contracts: list[dict[str, Any]],
+    spot: dict[str, Any],
+    frames: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Price each contract that last traded well before its market's spot
+    against the spot bar that holds its own last trade.
+
+    A priced contract whose trade falls on the market's quote day (the day of
+    its futures clock) and more than one bar before the spot's time gets that
+    bar's spot as ``spot_at_trade``, with its premium and yields recomputed
+    against it. The USD/TRY carry projection keeps the market spot. A contract
+    with no trade time, an earlier-day trade or no bar holding its trade keeps
+    the market spot and gets no ``spot_at_trade``; a rate is never invented.
+    """
+    clock = futures_clock(contracts)
+    spot_updated_at = spot.get("updated_at")
+    if clock is None or not spot_updated_at:
+        return contracts
+    spot_time = datetime.fromisoformat(spot_updated_at)
+    quote_day = clock.astimezone(ISTANBUL).date()
+
+    priced = []
+    for contract in contracts:
+        traded_at = contract.get("updated_at")
+        if contract.get("last") is None or not traded_at:
+            priced.append(contract)
+            continue
+        trade_time = datetime.fromisoformat(traded_at)
+        if (
+            trade_time.astimezone(ISTANBUL).date() != quote_day
+            or spot_time - trade_time <= SPOT_BAR
+        ):
+            priced.append(contract)
+            continue
+        try:
+            own = spot_at(market, trade_time, frames, spot.get("source") or "")
+        except Exception as exc:
+            print(
+                f"Warning: {market.pair} spot could not be read at "
+                f"{contract['symbol']}'s last trade {traded_at}: {exc}"
+            )
+            own = None
+        if own is None or not own.get("updated_at"):
+            priced.append(contract)
+            continue
+        priced.append({
+            **contract,
+            **spot_terms(contract["last"], own["last"], contract["days_to_maturity"]),
+            "spot_at_trade": {"last": own["last"], "updated_at": own["updated_at"]},
+        })
+    return priced
 
 
 def build_snapshot(now: datetime | None = None) -> dict[str, Any]:
@@ -904,8 +968,13 @@ def build_snapshot(now: datetime | None = None) -> dict[str, Any]:
                 spot_trend = fetch_spot_trend(market, spot, generated_at.date())
             except Exception as exc:
                 print(f"Warning: {market.pair} spot trend unavailable: {exc}")
-        contracts = market_contracts(
-            spot["last"], spot_trend["daily_factor"] if spot_trend else None
+        contracts = price_at_own_trades(
+            market,
+            market_contracts(
+                spot["last"], spot_trend["daily_factor"] if spot_trend else None
+            ),
+            spot,
+            frames,
         )
         if not contracts or not any(item["last"] is not None for item in contracts):
             raise RuntimeError(

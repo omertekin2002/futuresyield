@@ -314,6 +314,10 @@ button:hover {
   margin: 0;
   padding-left: 18px;
 }
+/* Missed trading days, then the market holidays, each under its own note. */
+.history-coverage-list ul + p {
+  margin-top: 8px;
+}
 /* Copy link, in the past-close banner: the link to the close on screen. */
 .share-link {
   display: flex;
@@ -1163,6 +1167,13 @@ canvas:focus-visible {
 .expiry-swatch {
   margin-right: 6px;
   vertical-align: -1px;
+  fill: var(--paper);
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+.unknown-swatch {
+  margin-right: 6px;
+  vertical-align: -2px;
   fill: var(--paper);
   stroke: var(--ink);
   stroke-width: 1.5;

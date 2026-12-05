@@ -6,9 +6,12 @@ archive never waits on the Pages build, permissions stay per job, the Pages
 actions run on Node 24, and every data-history fetch goes through
 scripts/fetch_history.sh, and every pip install is held to constraints.txt.
 The refresh installs only from a cached wheelhouse keyed on every dependency
-file, saved before the tests run, and the archive uses it when it is there.
+file, saved before the tests run, and the archive and the Pages build use it
+when it is there. Every job that builds the site installs holidays first, for
+the VİOP calendar build_site.sh writes.
 CI runs on every push, main included, and once a weekday after the end-of-day
-archive, and never gets a write scope. actionlint (run in CI's static job)
+archive, and never gets a write scope. Only that scheduled run passes
+--expect-latest to the archive audit. actionlint (run in CI's static job)
 checks the syntax; this checks the design.
 
 The repo's dependencies don't include a YAML parser, so the workflows are read
@@ -385,6 +388,42 @@ class CITriggerTests(unittest.TestCase):
                 self.assertNotIn("permissions", job.keys)
 
 
+class ArchiveAuditTests(unittest.TestCase):
+    """Only the scheduled run fails on a missing latest close, so an archive
+    outage turns the nightly run red without blocking unrelated pushes."""
+
+    def audit_step(self):
+        steps = [step for step in CI.jobs["archive"].steps
+                 if "python -m scripts.audit_history" in step]
+        self.assertEqual(len(steps), 1, "one audit step")
+        return steps[0]
+
+    def test_expect_latest_only_on_schedule(self):
+        step = self.audit_step()
+        self.assertIn("EXPECT_LATEST: ${{ github.event_name == 'schedule' }}", step)
+        lines = [line.strip() for line in code(step).splitlines()
+                 if "--expect-latest" in line]
+        self.assertEqual(lines, [
+            'if [[ "$EXPECT_LATEST" == true ]]; then args+=(--expect-latest); fi',
+        ])
+        self.assertIn('python -m scripts.audit_history "${args[@]}"', step)
+        self.assertEqual(code(step).count("EXPECT_LATEST"), 2)
+
+    def test_no_other_job_expects_the_latest_close(self):
+        for workflow, expected in ((PAGES, set()), (CI, {"archive"})):
+            self.assertEqual(
+                {name for name, job in workflow.jobs.items()
+                 if "--expect-latest" in code(job.text)},
+                expected,
+            )
+
+    def test_audit_reads_the_fetched_history(self):
+        step = self.audit_step()
+        self.assertIn("if: steps.archive.outputs.dir != ''", step)
+        self.assertIn("HISTORY_DIR: ${{ steps.archive.outputs.dir }}", step)
+        self.assertIn('args=("$HISTORY_DIR")', step)
+
+
 class PagesGraphTests(unittest.TestCase):
     def test_job_graph(self):
         self.assertEqual(PAGES.jobs["refresh"].needs, set())
@@ -568,10 +607,11 @@ class DependencyPinTests(unittest.TestCase):
     def test_the_reader_finds_every_install(self):
         """Guards the check above: an install it can't see isn't checked."""
         self.assertEqual(
-            {name for name, _ in self.install_steps(PAGES)}, {"refresh", "archive"}
+            {name for name, _ in self.install_steps(PAGES)}, {"refresh", "build", "archive"}
         )
         self.assertEqual(
-            {name for name, _ in self.install_steps(CI)}, {"tests", "smoke", "archive"}
+            {name for name, _ in self.install_steps(CI)},
+            {"tests", "static", "smoke", "archive"},
         )
         for workflow in (PAGES, CI):
             self.assertEqual(
@@ -648,7 +688,8 @@ class DependencyPinTests(unittest.TestCase):
 class WheelhouseTests(unittest.TestCase):
     """The refresh installs from a wheelhouse kept in the Actions cache, so a
     package PyPI stops serving, or a PyPI outage, can't stop it while the lock
-    is unchanged; the archive installs holidays from it when it is there."""
+    is unchanged; the archive and the Pages build install holidays from it
+    when it is there."""
 
     def setUp(self):
         self.refresh = PAGES.jobs["refresh"].steps
@@ -674,7 +715,7 @@ class WheelhouseTests(unittest.TestCase):
 
     def test_wheelhouse_key_covers_os_python_and_every_dependency_file(self):
         keys = {}
-        for name in ("refresh", "archive"):
+        for name in ("refresh", "build", "archive"):
             with self.subTest(job=name):
                 steps = PAGES.jobs[name].steps
                 restore = self.restore(steps)
@@ -689,6 +730,7 @@ class WheelhouseTests(unittest.TestCase):
                 setup = steps[self.index(steps, lambda s: uses_action(s, "actions/setup-python"), "setup-python")]
                 self.assertEqual(step_field(setup, "python-version"), "${{ env.PYTHON_VERSION }}")
         self.assertEqual(keys["refresh"], keys["archive"], "the archive reads the refresh's wheelhouse")
+        self.assertEqual(keys["refresh"], keys["build"], "the build reads the refresh's wheelhouse")
         self.assertRegex(PAGES.header, r'(?m)^  PYTHON_VERSION: "3\.\d+"$')
 
     def test_a_miss_downloads_with_the_constraints_and_saves_before_the_tests(self):
@@ -726,7 +768,12 @@ class WheelhouseTests(unittest.TestCase):
                 self.assertIn(CONSTRAINT, line)
 
     def test_archive_reads_the_wheelhouse_and_falls_back_to_pypi(self):
-        steps = self.archive
+        self.check_reads_the_wheelhouse_for_holidays(self.archive)
+
+    def test_pages_build_reads_the_wheelhouse_and_falls_back_to_pypi(self):
+        self.check_reads_the_wheelhouse_for_holidays(PAGES.jobs["build"].steps)
+
+    def check_reads_the_wheelhouse_for_holidays(self, steps):
         restore = self.index(steps, lambda s: uses_action(s, "actions/cache/restore"), "restore")
         self.assertFalse(
             [s for s in steps if uses_action(s, "actions/cache/save") or commands(s, PIP_DOWNLOAD)],
@@ -749,6 +796,47 @@ class WheelhouseTests(unittest.TestCase):
                 cached = condition.endswith("== 'true'")
                 self.assertEqual("--no-index" in lines[0].split(), cached)
                 self.assertEqual(f"--find-links {WHEELHOUSE}" in lines[0], cached)
+
+
+class SiteCalendarTests(unittest.TestCase):
+    """build_site.sh writes the VİOP calendar with scripts/build_calendar.py,
+    which needs holidays, so every job that builds the site installs it
+    before building."""
+
+    def test_holidays_is_installed_before_every_site_build(self):
+        jobs = {
+            (label, name): job
+            for workflow, label in ((PAGES, "pages.yml"), (CI, "ci.yml"))
+            for name, job in workflow.jobs.items()
+        }
+        builds = {key for key, job in jobs.items() if "bash scripts/build_site.sh" in code(job.text)}
+        self.assertEqual(builds, {("pages.yml", "build"), ("ci.yml", "static")})
+        for key in builds:
+            with self.subTest(job=key):
+                steps = jobs[key].steps
+                build = next(i for i, step in enumerate(steps) if "bash scripts/build_site.sh" in step)
+                installs = [
+                    i for i, step in enumerate(steps)
+                    if any("'^holidays=='" in line for line in commands(step, PIP_INSTALL))
+                ]
+                self.assertTrue(installs, "no holidays install")
+                self.assertLess(max(installs), build)
+                setup = next(
+                    i for i, step in enumerate(steps) if uses_action(step, "actions/setup-python")
+                )
+                self.assertLess(setup, min(installs))
+
+    def test_smoke_test_dependencies_include_holidays(self):
+        """The smoke test builds the site itself, from requirements-dev.txt."""
+        dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+        data = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+        pin = re.compile(r"(?m)^holidays==\S+$")
+        self.assertEqual(pin.findall(dev), pin.findall(data))
+        self.assertEqual(len(pin.findall(dev)), 1)
+        self.assertTrue(
+            any("--requirement requirements-dev.txt" in line
+                for step in CI.jobs["smoke"].steps for line in commands(step, PIP_INSTALL))
+        )
 
 
 if __name__ == "__main__":

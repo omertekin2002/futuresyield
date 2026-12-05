@@ -122,7 +122,9 @@ updater waits up to 2 seconds per stream connection for the quotes still
 missing it, and a time TradingView never sends stays unknown. A spot matched to the futures' last trade (below) carries
 `aligned_to`, an ISO timestamp, and `latest`, a positive `last` with an ISO
 `updated_at`; both are optional but come together, so earlier closes still
-validate. The strings
+validate. A contract priced against the spot of its own last trade (below)
+carries `spot_at_trade`, a positive `last` with an ISO `updated_at`; it is
+optional, so earlier closes still validate. The strings
 the dashboard renders must keep the updater's formats: VİOP symbols like
 `USDTRYV2026`, table codes like `F_USDTRY1026`, and labels like `Oct 2026`, so
 markup in upstream data is rejected before it is published. It lists every
@@ -155,9 +157,37 @@ futures before pricing them:
 - Every value built on the spot uses the matched one: premium, daily factor,
   yields, and the USD/TRY spot trend's `end_spot` and projection.
 
-Each market keeps one clock: a contract that last traded earlier in the day
-still uses its market's newest trade. Closes archived before this rule were
-captured without it and stay as published, with no `aligned_to`.
+Closes archived before this rule were captured without it and stay as
+published, with no `aligned_to`.
+
+**Each contract priced against the spot of its own last trade.** The market
+spot matches the newest trade, so a contract that last traded hours earlier
+the same day would otherwise be divided by a spot taken hours after its price,
+and its premium and every yield would carry the spot's move in between. After
+matching the market spot, the updater checks each priced contract:
+
+- If its `updated_at` falls on the market's quote day (the day of its futures
+  clock) and more than 15 minutes (one spot bar) before the market spot's
+  `updated_at`, the updater re-reads the spot from the 15-minute bar that holds
+  that contract's own trade, from the frames it already downloaded (XAU/TRY
+  again combines the XAU/USD and USD/TRY bars that hold it).
+- The contract's `premium_percent`, `annualized_premium_percent`,
+  `daily_yield_factor` and daily, monthly and annualized yields are computed
+  with the same formulas against that spot, and the contract records it as
+  `spot_at_trade: { "last", "updated_at" }`, the bar's close and start.
+- A contract within one bar of the market spot, with no trade time, a trade on
+  an earlier day (already tagged **stale**), or a trade no recorded bar holds
+  keeps the market spot and has no `spot_at_trade`; so does one whose bar
+  can't be read, with a `Warning:` line. A rate is never interpolated.
+- The market's `spot` block, the header, the price chart's spot line and the
+  USD/TRY carry projection (`expected_spot_at_maturity`,
+  `expected_short_profit_try`) keep the market spot.
+
+The inspector's Spot, Spot time, premium and yield arithmetic use the
+contract's own spot when it has one, with a line such as `Spot 66.1000 from the
+12:00 TRT bar, matched to this contract's last trade at 12:08 (the market spot
+in the header, 66.2500, is from 18:00).`. So do the Comparison table and the
+CSV's `spot` column, and the CSV's `contract_spot_time` gives that bar's start.
 
 **A spot taken after the futures' last trade.** The page applies the updater's
 rule itself: a spot with no `aligned_to` whose `updated_at` is more than 15
@@ -314,7 +344,12 @@ end-of-day snapshot per VİOP trading day on a separate `data-history` branch.
   matches its files, or if anything else is in the directory. The smoke test
   then opens every archived close in a headless browser when
   `VADE_ARCHIVE_DIR` points at that directory. A change that would strand
-  archived closes fails CI instead of the live site.
+  archived closes fails CI instead of the live site. The scheduled 00:50 TRT
+  run adds `--expect-latest`, which also fails when the newest close is older
+  than the latest trading day due by 00:30 TRT the next calendar day (holidays
+  and weekends come from the VİOP calendar), so a missed capture turns CI red
+  the same night. Earlier trading days with no close are listed on a `note:`
+  line without failing the run. `--now <ISO datetime>` checks at another time.
 - **Size.** About 27 KB per trading day, roughly 7 MB a year.
 
 ### Browsing past closes
@@ -326,16 +361,33 @@ dashboard (spot, curves, yields, carry and the contract board) from that day's
 snapshot, for every market.
 
 - **Coverage.** Beside the menus, a line says how deep the archive is, for
-  example "19 closes since 26 Oct 2026 · 1 weekday not captured". It counts
-  the closes the history index lists and the weekdays strictly between the
-  earliest and latest of them that have no close; weekdays after the latest
-  close are not counted, since a day is archived only after 23:15. The
-  "not captured" part opens a list of those days, oldest first, such as
-  "Thu 29 Oct 2026: no capture". Each may have been a public holiday or a
-  missed capture; the page never says which, and never fills one in. Escape,
-  a click elsewhere or leaving the list closes it. With
-  none missing the line says "no weekday missing". It reads only the index
-  already loaded, updates when a re-read changes it, and hides with the menu.
+  example "27 closes since 26 Oct 2026 · 2 trading days not captured". It
+  looks at the weekdays strictly between the earliest and latest close the
+  history index lists that have no close; weekdays after the latest close are
+  not counted, since a day is archived only after 23:15. The VİOP calendar
+  (see **Market calendar** below) splits them: only trading days, when VİOP
+  held a session, count as not captured, and market holidays are listed
+  apart. The "not captured" part opens a list, oldest first within each
+  kind: the missed trading days, such as "Wed 02 Dec 2026: no capture", then
+  the holidays, such as "Thu 29 Oct 2026: market holiday (Republic Day)".
+  With no trading day missing the line says "no trading day missing", and
+  opens the holidays as "no trading day missing (1 market holiday)" when
+  there are any. Gaps are never filled in. Escape, a click elsewhere or
+  leaving the list closes it. It reads only the index and calendar already
+  loaded, updates when a re-read changes them, and hides with the menu.
+- **Market calendar.** `scripts/build_calendar.py`, run by
+  `scripts/build_site.sh`, writes `_site/data/calendar.json`: every weekday
+  VİOP held no session (a Türkiye public holiday) with its English name, from
+  the year of the earliest archived close through next year. It takes the
+  dates from `scripts/market_calendar.py`, the calendar the updater dates
+  maturities and sessions with (the pinned `holidays` package,
+  `observed=False`), so the page and the updater can't disagree. Half days
+  held a session, so they are trading days, and a missing one is a missed
+  capture. The page loads the file with the history index, and again with a
+  later read of the index while it has never loaded. Until it loads, or for
+  a day outside the years it covers, every gap keeps saying it may have been
+  a public holiday or a missed capture ("1 weekday not captured", "no
+  weekday missing"): the page never guesses.
 - **Unmistakable.** A "Past close" banner and a "Historical · close of …"
   status replace the live freshness state. The one-minute poll never replaces a
   past close; **Back to live**, **Refresh**, or choosing **Live** returns to live
@@ -501,9 +553,10 @@ example `vade-USDTRY-2026-10-07-vs-2026-09-30.csv`.
   `on 2026-09-30: no bid` (a value missing on the compared close) or
   `not listed on 2026-09-30`. Reasons are separated by `; ` and each is listed
   once. `missing` is empty when the row has every value.
-  `days_rolled_forward_from` and `published_market_date` are context, not
-  values, so they are empty without a reason when nothing was rolled forward
-  or recounted.
+  `days_rolled_forward_from`, `published_market_date` and
+  `contract_spot_time` are context, not values, so they are empty without a
+  reason when nothing was rolled forward or recounted, or the contract used
+  its market's spot.
 
 Prices and spot are in the market's `spot_unit` (TRY per USD, per EUR or per
 gram). Times are ISO 8601 with an offset, as the snapshot stores them.
@@ -516,8 +569,9 @@ gram). Times are ISO 8601 with an offset, as the snapshot stores them.
 | `snapshot_generated_at` | When the snapshot on screen was generated |
 | `days_rolled_forward_from` | The live snapshot's own `market_date` when its days left and yields were rolled forward to `market_date`; empty otherwise |
 | `published_market_date` | An archived close's published `market_date` when it was published counted from the next day and its days left and yields were recounted from its session, `market_date`; empty otherwise |
-| `spot`, `spot_unit` | Spot reference and its unit |
-| `spot_time`, `spot_source` | When the spot reference was taken, and its source |
+| `spot`, `spot_unit` | The spot the row's premium and yields divide by, and its unit: the contract's own `spot_at_trade` when it has one, else the market spot |
+| `spot_time`, `spot_source` | When the market spot reference was taken, and its source |
+| `contract_spot_time` | Start of the 15-minute spot bar that holds the contract's own last trade, when the row's `spot` is that bar's close; empty when it is the market spot |
 | `maturity_month` | Maturity month, `YYYY-MM`, as in `?maturity=` |
 | `label`, `symbol`, `code` | Contract label (`Oct 2026`), VİOP symbol and table code |
 | `maturity_date`, `days_left` | Maturity date and calendar days left from `market_date` |
@@ -534,7 +588,7 @@ gram). Times are ISO 8601 with an offset, as the snapshot stores them.
 | `compare_market_date` | With a comparison: the compared close's date |
 | `compare_last`, `compare_bid`, `compare_ask` | The same maturity's prices on the compared close, matched by maturity month |
 | `compare_last_trade_at`, `compare_stale` | Its last trade and stale flag on the compared close, by that close's own latest quote day |
-| `compare_spot`, `compare_premium_percent`, `compare_days_left` | Spot, premium and days left on the compared close |
+| `compare_spot`, `compare_premium_percent`, `compare_days_left` | Spot (that contract's own when it has one), premium and days left on the compared close |
 | `compare_yield_1d_percent`, `compare_yield_30d_percent`, `compare_yield_365d_percent` | Its yields on the compared close, from that close's own spot and days left |
 | `delta_price`, `delta_spot` | Change in last price and in spot, in `spot_unit` |
 | `delta_premium_pp` | Change in premium, in percentage points |
@@ -619,8 +673,9 @@ while the lock is unchanged. The cache key covers the runner OS, the Python
 version and the hashes of `requirements.txt`, `requirements-borsapy.txt` and
 `constraints.txt`. On a miss the job downloads the wheels from PyPI with the
 same constraints (about 140 MB) and saves them at once, before the tests run.
-The `archive` job installs `holidays` from the same wheelhouse when it is
-cached, and from PyPI otherwise. CI keeps installing from PyPI.
+The `archive` and `build` jobs install `holidays` (the archive to date
+closes, the build for the market calendar) from the same wheelhouse when it
+is cached, and from PyPI otherwise. CI keeps installing from PyPI.
 
 **Why borsapy is installed with `--no-deps`.** borsapy 0.10.2 (and 0.11.0)
 requires `tradingview-screener`, which was removed from PyPI and GitHub, so a
@@ -689,7 +744,13 @@ comparison overlay in headless Chromium for console errors and the main
 rendered values. The browser clock is pinned to the fixture's market date;
 separate cases move it to later Istanbul days and check the recomputed days
 left, yields and carry against hand-computed values, and check the data status
-inside and outside the refresh window, in Istanbul and other time zones. It never touches the
+inside and outside the refresh window, in Istanbul and other time zones. The
+`year_change` cases (`-k year_change`) walk the Dec 2026 expiry into 2027 with
+test-only closes of 30 and 31 Dec 2026 and a live 4 Jan 2027: days left
+counted across the year, the matured contract leaving the board, comparisons
+and History across the roll, New Year's Day as a market holiday in the
+coverage line and History gaps, a dated link staying put, and the data status.
+It never touches the
 network. The `discover` command above skips it, so the updater tests still run
 without a browser.
 
@@ -820,10 +881,15 @@ unusual point can be checked without reading across the board:
     interpolated: **Not listed on this close** (the contract wasn't listed
     yet, or no longer); **Listed, no price** (listed with no last price, so
     the premium and yield cells are empty); **Could not be loaded** with the
-    reason, while the other closes still render; and **No archived close for
-    N weekdays (a holiday or a missed capture)** between two closes that
-    have weekdays between them. The archive doesn't say which of the two a
-    gap is, so the table doesn't either, and gaps are never backfilled.
+    reason, while the other closes still render; and a gap row between two
+    closes that have weekdays between them, saying what they were by the
+    market calendar: **No session on 1 weekday (Republic Day)** for market
+    holidays, **No archived close for 2 trading days (missed capture)** for
+    trading days with no close, or both, as in "No session on 1 weekday
+    (Democracy and National Unity Day); no archived close for 42 trading days
+    (missed capture)". Until the calendar loads it says **No archived close
+    for N weekdays (a holiday or a missed capture)**. Gaps are never
+    backfilled.
   - **Retry.** While any close on screen could not be loaded, a **Retry**
     button beside the coverage line names how many, such as "Retry 1 close".
     It fetches only those closes again, a few at a time, and never the ones
@@ -846,7 +912,8 @@ unusual point can be checked without reading across the board:
     loaded, so it fetches nothing. Its x axis is calendar time, so missing
     closes keep their width. The line breaks at every close that is not
     listed, listed with no price or could not be loaded (each marked with a
-    cross), and at weekdays with no archived close (hatched along the axis).
+    cross), and at weekdays with no archived close (hatched along the axis,
+    each band titled like the table's gap row).
     Nothing is interpolated across a break. Stale points are hollow, and the
     day on screen is ringed in yellow and labelled **Live** or **On screen**.
     Every other point is a link with the same URL as that close's table
@@ -876,8 +943,9 @@ or a new close that breaks the page fails CI the same day. It never deploys. It 
 offline on Python 3.10 and 3.12, checks `app.js` syntax with `node --check`,
 checks that `data/market.json` parses, validates it and
 `tests/fixtures/market.json` with `scripts/snapshot_schema.py`, and assembles
-the site with `scripts/build_site.sh`, which fails if any file the site needs
-is missing, and lints both workflows with a pinned, checksum-verified
+the site with `scripts/build_site.sh` (after installing `holidays` for the
+market calendar), which fails if any file the site needs is missing or
+`holidays` can't be imported, and lints both workflows with a pinned, checksum-verified
 `actionlint` release. `tests/test_workflows.py` checks the workflows' design:
 every job has a timeout, `archive` doesn't wait on the Pages build, write
 permissions stay per job, every action is on its Node 24 major, and every
@@ -885,7 +953,8 @@ permissions stay per job, every action is on its Node 24 major, and every
 `pip install` passes `--constraint constraints.txt`, the refresh installs only
 from its cached wheelhouse, saved before the tests run, and CI keeps running on
 pushes to `main` and on its weekday schedule with no write permission.
-A separate `smoke` job installs `requirements-dev.txt` and Chromium and runs
+A separate `smoke` job installs `requirements-dev.txt` (which pins `holidays`
+too, since the smoke test builds the site) and Chromium and runs
 `python -m unittest tests/e2e/test_dashboard_smoke.py -v`, including the
 accessibility audit.
 
@@ -926,18 +995,33 @@ of resource, must be added to the policy deliberately.
   A contract without a time is never marked stale. Snapshots written before
   `updated_at` could be null filled a missing time in with the snapshot's own
   `generated_at`, so a contract time equal to it also shows "—". Chart
-  tooltips and the keyboard read-out include the same line; with a comparison
-  on, it describes only the day on screen.
+  tooltips and the keyboard read-out include the same line, or "No last trade
+  time" in place of "—"; with a comparison on, it describes only the day on
+  screen.
 - **Stale points on the charts.** Both curves draw a stale contract as a
   larger, hollow point with a dotted outline instead of the solid round
-  marker, and the line still passes through it. Points without a trade time
-  ("—") are never stale and are drawn normally. Stale points stay plotted and
+  marker, and the line still passes through it. Stale points stay plotted and
   count towards the peak and the averages. When the day on screen has a stale
   point, a key under the chart reads, for example, "Stale: 2 of 16 maturities
   last traded before the latest quote day."; otherwise it is hidden. A stale
   yield peak keeps its ring, and its tag ends in **STALE**, for example
   `HIGHEST ANNUALIZED · 52.10% · STALE`. Only the day on screen is marked: the
   comparison line keeps its hollow squares.
+- **Points without a trade time on the charts.** A priced contract whose
+  quote carried no last-trade time (the board's "—", including the old
+  `generated_at` stand-in) is never stale, but its price may be from an
+  earlier day. Both curves draw it as a larger, hollow point with a dashed
+  outline and a small cross inside; a near-expiry one keeps its triangle and
+  gains the same dashed outline and cross. The line still passes through it,
+  and it stays plotted and counts towards the scale, the peak and the
+  averages. When the day on screen has such a point, the key reads, for
+  example, "Time unknown: 1 of 16 maturities has no last-trade time; its price
+  may be from an earlier day."; otherwise that entry is hidden. A yield peak
+  without a trade time keeps its ring, its tag ends in **TIME UNKNOWN**, for
+  example `HIGHEST ANNUALIZED · 31.82% · TIME UNKNOWN`, and the summary says
+  its last-trade time is unknown. Tooltips and the keyboard read-out say "No
+  last trade time", and the board's "—" tells screen readers the quote carried
+  no trade time. Only the day on screen is marked: comparison points never are.
 
 This project is for personal and educational use only. It is not investment
 advice. Review borsapy's upstream data-license disclaimer before use; commercial
