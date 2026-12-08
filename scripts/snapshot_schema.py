@@ -150,6 +150,30 @@ class Checker:
         if not is_number(value) or value <= 0:
             self.fail(f"{path}.{key}", f"must be a finite positive number, got {value!r}")
 
+    def trend_windows(self, trend: dict[str, Any], path: str) -> None:
+        """Check the per-lookback windows a trend was chosen from, if listed.
+
+        Snapshots from before the comparison have no ``windows`` and pass.
+        """
+        if "windows" not in trend:
+            return
+        windows = trend["windows"]
+        if not isinstance(windows, list) or not windows:
+            self.fail(f"{path}.windows", "must be a non-empty list")
+            return
+        for index, window in enumerate(windows):
+            item = f"{path}.windows[{index}]"
+            if not isinstance(window, dict):
+                self.fail(item, "must be an object")
+                continue
+            lookback = window.get("lookback_days")
+            if isinstance(lookback, bool) or not isinstance(lookback, int) or lookback <= 0:
+                self.fail(f"{item}.lookback_days", f"must be a positive integer, got {lookback!r}")
+            if window.get("daily_factor") is not None:
+                self.positive_number(window, "daily_factor", item)
+            for field in SPOT_TREND_NUMBERS:
+                self.number_or_null(window, field, item)
+
     def snapshot(self, snapshot: Any) -> None:
         if not isinstance(snapshot, dict):
             self.fail("$", f"must be an object, got {type(snapshot).__name__}")
@@ -226,6 +250,7 @@ class Checker:
             self.positive_number(trend, "daily_factor", f"{path}.spot_trend")
             for field in SPOT_TREND_NUMBERS:
                 self.number_or_null(trend, field, f"{path}.spot_trend")
+            self.trend_windows(trend, f"{path}.spot_trend")
         elif trend is not None:
             self.fail(f"{path}.spot_trend", "must be an object or null")
 

@@ -478,6 +478,61 @@ class SpotTrendTests(unittest.TestCase):
             trend["daily_factor"], (49.2 / 44.6304) ** (1 / 181), places=12
         )
 
+    def test_uses_the_window_with_the_highest_daily_appreciation(self):
+        # Spot ends at 50 on Wed 7 Oct 2026. Targets: 7 Oct 2025 (365 days),
+        # 10 Apr 2026 (180 days) and 7 Sep 2026 (30 days), all trading days.
+        closes = {"2025-10-07": 41.0, "2026-04-10": 45.0, "2026-09-07": 48.0}
+        spot = {"last": 50.0, "updated_at": "2026-10-07T13:45:00+03:00"}
+        with patch("scripts.update_data.bp.FX", self.fake_fx(closes)):
+            trend = fetch_spot_trend(MARKETS["USDTRY"], spot, date(2026, 10, 7))
+
+        factors = {
+            365: (50.0 / 41.0) ** (1 / 365),
+            180: (50.0 / 45.0) ** (1 / 180),
+            30: (50.0 / 48.0) ** (1 / 30),
+        }
+        self.assertEqual(
+            [window["lookback_days"] for window in trend["windows"]], [365, 180, 30]
+        )
+        for window in trend["windows"]:
+            with self.subTest(lookback=window["lookback_days"]):
+                self.assertAlmostEqual(
+                    window["daily_factor"], factors[window["lookback_days"]], places=12
+                )
+                self.assertEqual(window["days"], window["lookback_days"])
+        # 30 days: 4.17% in a month beats 11.1% in six months and 22% in a year.
+        self.assertEqual(trend["lookback_days"], 30)
+        self.assertEqual(trend["start_date"], "2026-09-07")
+        self.assertEqual(trend["start_spot"], 48.0)
+        self.assertAlmostEqual(trend["daily_factor"], factors[30], places=12)
+        self.assertEqual(trend["selection"], "highest_daily_factor")
+
+    def test_highest_window_can_be_the_longest(self):
+        closes = {"2025-10-07": 40.0, "2026-04-10": 46.0, "2026-09-07": 49.5}
+        spot = {"last": 50.0, "updated_at": "2026-10-07T13:45:00+03:00"}
+        with patch("scripts.update_data.bp.FX", self.fake_fx(closes)):
+            trend = fetch_spot_trend(MARKETS["USDTRY"], spot, date(2026, 10, 7))
+
+        self.assertEqual(trend["lookback_days"], 365)
+        self.assertAlmostEqual(
+            trend["daily_factor"], (50.0 / 40.0) ** (1 / 365), places=12
+        )
+
+    def test_window_without_history_is_listed_and_skipped(self):
+        # Only the 180-day close is there: the other two drop out.
+        closes = {"2026-04-10": 44.6304}
+        spot = {"last": 49.19, "updated_at": "2026-10-07T13:45:00+03:00"}
+        with patch("scripts.update_data.bp.FX", self.fake_fx(closes)):
+            trend = fetch_spot_trend(MARKETS["USDTRY"], spot, date(2026, 10, 7))
+
+        self.assertEqual(trend["lookback_days"], 180)
+        self.assertEqual(
+            trend["windows"][0], {"lookback_days": 365, "daily_factor": None}
+        )
+        self.assertEqual(
+            trend["windows"][2], {"lookback_days": 30, "daily_factor": None}
+        )
+
     def test_missing_history_raises(self):
         spot = {"last": 49.19, "updated_at": "2026-10-07T13:45:00+03:00"}
         with patch("scripts.update_data.bp.FX", self.fake_fx({})):

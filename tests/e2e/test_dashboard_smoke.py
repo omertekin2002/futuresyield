@@ -2628,6 +2628,93 @@ class DashboardSmokeTests(unittest.TestCase):
             with self.subTest(detail=key):
                 self.assertEqual(rows[key]["detail"], detail)
 
+    # The carry trend: one window per lookback, the highest one used
+
+    def test_carry_shows_each_trend_window_and_uses_the_highest(self):
+        self.open_dashboard("?market=USDTRY")
+        items = self.page.locator("#trend-windows > li")
+        expect(items).to_have_count(3)
+        # From tests/fixtures/market.json: 180 days is the steepest of the three.
+        expect(items.locator("span")).to_have_text(
+            ["365 days", "180 days · Used", "30 days"]
+        )
+        expect(items.locator("strong")).to_have_text(["+0.0449%", "+0.0541%", "+0.0504%"])
+        expect(items.locator("small")).to_have_text([
+            "07 Oct 2025 → 07 Oct 2026",
+            "10 Apr 2026 → 07 Oct 2026",
+            "07 Sept 2026 → 07 Oct 2026",
+        ])
+        expect(self.page.locator("#trend-windows > li.is-used")).to_have_attribute(
+            "data-lookback", "180"
+        )
+        expect(self.page.locator("#trend-daily")).to_have_text("+0.0541%")
+        expect(self.page.locator("#trend-formula-label")).to_have_text(
+            "Daily appreciation · highest for N = 365, 180 and 30"
+        )
+        expect(self.page.locator("#trend-lookback")).to_have_text("N")
+        expect(self.page.locator("#carry-summary")).to_contain_text(
+            "At the 180-day average pace of +0.0541% a day, the highest of the "
+            "365, 180 and 30-day paces, "
+        )
+        expect(self.page.locator("#carry-footnote")).to_contain_text(
+            "rising at the highest of its average daily paces over the last "
+            "365, 180 and 30 days"
+        )
+
+    def test_carry_uses_the_steepest_window_when_a_shorter_one_wins(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        market = snapshot["markets"]["USDTRY"]
+        thirty = market["spot_trend"]["windows"][2]
+        market["spot_trend"] = {
+            **market["spot_trend"],
+            **{key: value for key, value in thirty.items()},
+        }
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+
+        expect(self.page.locator("#trend-windows > li.is-used")).to_have_attribute(
+            "data-lookback", "30"
+        )
+        expect(self.page.locator("#trend-window")).to_have_text(
+            "07 Sept 2026 → 07 Oct 2026 · 30 days"
+        )
+        expect(self.page.locator("#carry-summary")).to_contain_text(
+            "At the 30-day average pace of +0.0504% a day"
+        )
+
+    def test_carry_marks_a_trend_window_without_history(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        windows = snapshot["markets"]["USDTRY"]["spot_trend"]["windows"]
+        windows[2] = {"lookback_days": 30, "daily_factor": None}
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+
+        last = self.page.locator("#trend-windows > li").nth(2)
+        expect(last.locator("span")).to_have_text("30 days")
+        expect(last.locator("strong")).to_have_text("—")
+        expect(last.locator("small")).to_have_text("No history for this window")
+        expect(self.page.locator("#trend-windows > li.is-used")).to_have_attribute(
+            "data-lookback", "180"
+        )
+
+    def test_carry_from_a_snapshot_without_trend_windows(self):
+        """Closes archived before the comparison have a single 180-day trend."""
+        snapshot = copy.deepcopy(self.snapshot)
+        del snapshot["markets"]["USDTRY"]["spot_trend"]["windows"]
+        del snapshot["markets"]["USDTRY"]["spot_trend"]["selection"]
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+
+        expect(self.page.locator("#trend-windows")).to_be_hidden()
+        expect(self.page.locator("#trend-formula-label")).to_have_text("Daily appreciation")
+        expect(self.page.locator("#trend-lookback")).to_have_text("180")
+        expect(self.page.locator("#carry-summary")).to_have_text(
+            re.compile(r"^At the 180-day average pace of \+0\.0541% a day, \d+ of ")
+        )
+        expect(self.page.locator("#carry-footnote")).to_contain_text(
+            "The window starts at the last daily close on or before 180 days ago."
+        )
+
     def test_inspector_fills_in_the_usdtry_arithmetic(self):
         self.open_dashboard("?market=USDTRY")
         expect(self.page.locator("#inspector")).to_be_hidden()
@@ -2660,7 +2747,7 @@ class DashboardSmokeTests(unittest.TestCase):
             **details,
             "days": "Calendar days from 07 Oct 2026",
             "spot": "TRY per USD",
-            "trend-window": "180 days",
+            "trend-window": "180 days · highest of the 365, 180 and 30-day paces",
             "trend-factor": "(49.1949 / 44.6304)^(1 / 180)",
         })
         expect(self.page.locator("#inspector-day")).to_have_text(f"Live · {LIVE_LABEL}")

@@ -79,6 +79,8 @@ const elements = {
   trendEndLabel: document.querySelector("#trend-end-label"),
   trendEndSpot: document.querySelector("#trend-end-spot"),
   trendLookback: document.querySelector("#trend-lookback"),
+  trendFormulaLabel: document.querySelector("#trend-formula-label"),
+  trendWindows: document.querySelector("#trend-windows"),
   contractsCaption: document.querySelector("#contracts-caption"),
   canvas: document.querySelector("#curve-chart"),
   tooltip: document.querySelector("#chart-tooltip"),
@@ -916,20 +918,68 @@ function renderRows(contracts) {
     ?.focus({ preventScroll: true });
 }
 
+// The lookback windows a spot trend was measured over, longest first. The
+// trend itself is the one with the highest daily factor. A snapshot from
+// before the comparison lists none, so its trend is its only window.
+function trendWindows(trend) {
+  if (!trend) return [];
+  return Array.isArray(trend.windows) && trend.windows.length ? trend.windows : [trend];
+}
+
+// "365, 180 and 30" for the lookbacks a trend compared.
+function lookbackList(windows) {
+  const days = windows.map((entry) => entry.lookback_days);
+  return days.length > 1
+    ? `${days.slice(0, -1).join(", ")} and ${days.at(-1)}`
+    : String(days[0] ?? "");
+}
+
+function renderTrendWindows(trend) {
+  const windows = trendWindows(trend);
+  elements.trendWindows.hidden = windows.length < 2;
+  if (elements.trendWindows.hidden) {
+    elements.trendWindows.replaceChildren();
+    return;
+  }
+  elements.trendWindows.innerHTML = windows.map((entry) => {
+    const measured = hasNumber(entry.daily_factor);
+    const used = measured && entry.lookback_days === trend.lookback_days;
+    const span = measured
+      ? `${formatDay(entry.start_date)} → ${formatDay(entry.end_date)}`
+      : "No history for this window";
+    return `
+      <li class="trend-window${used ? " is-used" : ""}" data-lookback="${escapeHtml(entry.lookback_days)}">
+        <span>${escapeHtml(entry.lookback_days)} days${used ? " <b>· Used</b>" : ""}</span>
+        <strong class="${signedClass(entry.daily_percent)}">${formatYield(entry.daily_percent, "daily")}</strong>
+        <small>${escapeHtml(span)}</small>
+      </li>`;
+  }).join("");
+}
+
 function renderCarry(data) {
   elements.carrySection.hidden = !hasNumber(data.contract_size);
   if (elements.carrySection.hidden) return;
 
   const trend = data.spot_trend;
-  const lookback = trend?.lookback_days ?? 180;
+  const windows = trendWindows(trend);
+  const compared = windows.length > 1;
   const contractSize = data.contract_size.toLocaleString("en-US");
-  elements.trendLookback.textContent = lookback;
+  elements.trendLookback.textContent = compared ? "N" : (trend?.lookback_days ?? "N");
+  elements.trendFormulaLabel.textContent = compared
+    ? `Daily appreciation · highest for N = ${lookbackList(windows)}`
+    : "Daily appreciation";
   elements.carryContractSize.textContent = contractSize;
+  const pace = compared
+    ? `the highest of its average daily paces over the last ${lookbackList(windows)} days`
+    : "its average daily pace";
+  const start = compared || !trend
+    ? "Each window starts at the last daily close on or before that many days ago."
+    : `The window starts at the last daily close on or before ${trend.lookback_days} days ago.`;
   elements.carryFootnote.textContent =
-    "A projection, not a forecast. It assumes spot keeps rising at its average " +
-    `daily pace, a short filled at the current bid, and ${contractSize} ` +
-    `${data.base_asset} per contract. Fees, taxes, and margin are ignored. ` +
-    `The window starts at the last daily close on or before ${lookback} days ago.`;
+    `A projection, not a forecast. It assumes spot keeps rising at ${pace}, ` +
+    `a short filled at the current bid, and ${contractSize} ` +
+    `${data.base_asset} per contract. Fees, taxes, and margin are ignored. ${start}`;
+  renderTrendWindows(trend);
 
   if (trend) {
     const start = dateFormat.format(parseMarketDate(trend.start_date));
@@ -962,12 +1012,17 @@ function renderCarry(data) {
   const noBidNote = noBid
     ? ` ${noBid} ${noBid === 1 ? "contract has" : "contracts have"} no bid in this snapshot.`
     : "";
+  const paceNote = compared
+    ? `At the ${trend?.lookback_days}-day average pace of ` +
+      `${formatYield(trend?.daily_percent, "daily")} a day, the highest of the ` +
+      `${lookbackList(windows)}-day paces, `
+    : `At the ${trend?.days}-day average pace of ` +
+      `${formatYield(trend?.daily_percent, "daily")} a day, `;
   elements.carrySummary.textContent = trend
-    ? `At the ${trend.days}-day average pace of ` +
-      `${formatYield(trend.daily_percent, "daily")} a day, ${profitable} of ` +
+    ? `${paceNote}${profitable} of ` +
       `${priced.length} contracts with a bid show an expected profit when shorted.` +
       noBidNote
-    : `The ${lookback}-day spot history was unavailable for this snapshot, ` +
+    : "The spot history was unavailable for this snapshot, " +
       "so no projection is shown.";
 
   elements.carryRows.innerHTML = data.contracts.map((contract) => {
@@ -1544,8 +1599,9 @@ function renderInspector(contract) {
   const expectedSpot = contract.expected_spot_at_maturity;
   const profit = contract.expected_short_profit_try;
   const contractSize = data.contract_size.toLocaleString("en-US");
+  const windows = trendWindows(trend);
   const noProjection =
-    `No projection: the ${trend?.lookback_days ?? 180}-day spot history was unavailable for this snapshot.`;
+    "No projection: the spot history was unavailable for this snapshot.";
   fillInspectorList(elements.inspectorCarry, [
     {
       key: "trend-window",
@@ -1553,7 +1609,11 @@ function renderInspector(contract) {
       value: trend
         ? `${formatDay(trend.start_date)} → ${formatDay(trend.end_date)}`
         : "Unavailable",
-      detail: trend ? `${trend.days} days` : noProjection,
+      detail: !trend
+        ? noProjection
+        : windows.length > 1
+          ? `${trend.days} days · highest of the ${lookbackList(windows)}-day paces`
+          : `${trend.days} days`,
     },
     {
       key: "trend-factor",
@@ -2784,14 +2844,13 @@ function boardCsvColumns(data, { carry, compareDate, compareMarket }) {
   ];
 
   if (carry) {
-    const lookback = data.spot_trend?.lookback_days ?? 180;
     columns.push(
       {
         name: "expected_spot_at_maturity",
         value: (row) => row.now.contract.expected_spot_at_maturity,
         gap: () => data.spot_trend
           ? "no projection"
-          : `no projection: no ${lookback}-day spot history`,
+          : "no projection: no spot history",
       },
       {
         name: "expected_short_profit_try",

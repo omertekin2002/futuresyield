@@ -209,6 +209,42 @@ class InvalidSnapshotTests(unittest.TestCase):
         self.usd["spot_trend"] = "1.0005"
         self.assert_rejected("markets.USDTRY.spot_trend")
 
+    def test_spot_trend_windows_are_checked_when_listed(self):
+        trend = self.usd["spot_trend"]
+        self.assertEqual(len(trend["windows"]), 3)
+        cases = (
+            ("windows", [], "markets.USDTRY.spot_trend.windows"),
+            ("windows", "365,180,30", "markets.USDTRY.spot_trend.windows"),
+        )
+        for key, value, path in cases:
+            with self.subTest(value=value):
+                broken = copy.deepcopy(trend)
+                broken[key] = value
+                self.usd["spot_trend"] = broken
+                self.assert_rejected(path)
+        window_cases = (
+            ("lookback_days", 0, "lookback_days"),
+            ("lookback_days", "30", "lookback_days"),
+            ("lookback_days", True, "lookback_days"),
+            ("daily_factor", -1.0, "daily_factor"),
+            ("start_spot", "48.4", "start_spot"),
+        )
+        for key, value, field in window_cases:
+            with self.subTest(key=key, value=value):
+                broken = copy.deepcopy(trend)
+                broken["windows"][2][key] = value
+                self.usd["spot_trend"] = broken
+                self.assert_rejected(f"markets.USDTRY.spot_trend.windows[2].{field}")
+
+    def test_accepts_unmeasured_window_and_trend_without_windows(self):
+        trend = copy.deepcopy(self.usd["spot_trend"])
+        trend["windows"][0] = {"lookback_days": 365, "daily_factor": None}
+        self.usd["spot_trend"] = trend
+        validate_snapshot(self.snapshot)
+        # Snapshots archived before the comparison list no windows.
+        del trend["windows"]
+        validate_snapshot(self.snapshot)
+
     def test_missing_contract_key(self):
         del self.front["days_to_maturity"]
         del self.front["status"]

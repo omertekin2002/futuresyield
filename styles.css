@@ -1327,6 +1327,42 @@ canvas:focus-visible {
 .carry-key strong {
   font: 900 20px/1 var(--display);
 }
+.trend-windows {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  padding: 0;
+  border-bottom: 1px solid var(--ink);
+  background: var(--paper);
+  list-style: none;
+}
+.trend-windows[hidden] {
+  display: none;
+}
+.trend-window {
+  padding: 10px 12px;
+}
+.trend-window + .trend-window {
+  border-left: 1px solid var(--ink);
+}
+.trend-window span,
+.trend-window small {
+  display: block;
+  font-size: 12px;
+}
+.trend-window b {
+  font: 700 12px/1.2 var(--sans);
+  text-transform: uppercase;
+}
+.trend-window strong {
+  display: block;
+  margin: 4px 0;
+  font: 700 14px/1.2 var(--sans);
+}
+.trend-window.is-used {
+  color: var(--paper);
+  background: var(--ink);
+}
 .carry-formulas {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1780,6 +1816,13 @@ footer p {
   .carry-formulas {
     grid-template-columns: 1fr;
   }
+  .trend-windows {
+    grid-template-columns: 1fr;
+  }
+  .trend-window + .trend-window {
+    border-left: 0;
+    border-top: 1px solid var(--ink);
+  }
   .carry-formulas .formula-block + .formula-block {
     border-left: 0;
     border-top: 1px solid var(--ink);
@@ -2093,6 +2136,7 @@ footer p {
   .chart-legend,
   .chart-key,
   .stat-strip,
+  .trend-windows,
   .yield-toolbar,
   .yield-readouts,
   .yield-footnote,

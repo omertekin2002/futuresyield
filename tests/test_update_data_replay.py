@@ -330,15 +330,46 @@ class HappyPathTests(ReplayTestCase):
         snapshot = self.build()
         trend = snapshot["markets"]["USDTRY"]["spot_trend"]
 
-        # 180 days before 20 Nov is Sun 24 May; Fri 22 May is the last close
-        # on or before it, and the recorded Mon 25 May close is ignored.
-        self.assertEqual(trend["start_date"], "2026-05-22")
-        self.assertEqual(trend["start_spot"], 45.7392)
+        # Each window starts at the last close on or before its target and
+        # ends at the aligned spot, the one the contracts use.
+        # 365 days before 20 Nov 2026 is Thu 20 Nov 2025, a trading day.
+        # 180 days before is Sun 24 May; Fri 22 May is the last close on or
+        # before it, and the recorded Mon 25 May close is ignored.
+        # 30 days before is Wed 21 Oct, a trading day.
+        expected = [
+            (365, "2025-11-20", 42.3757, 365),
+            (180, "2026-05-22", 45.7392, 182),
+            (30, "2026-10-21", 49.6381, 30),
+        ]
+        self.assertEqual(
+            [window["lookback_days"] for window in trend["windows"]], [365, 180, 30]
+        )
+        for window, (lookback, start_date, start_spot, days) in zip(
+            trend["windows"], expected
+        ):
+            with self.subTest(lookback=lookback):
+                self.assertEqual(window["start_date"], start_date)
+                self.assertEqual(window["start_spot"], start_spot)
+                self.assertEqual(window["end_date"], "2026-11-20")
+                self.assertEqual(window["end_spot"], 50.57642)
+                self.assertEqual(window["days"], days)
+                self.assertAlmostEqual(
+                    window["daily_factor"],
+                    (50.57642 / start_spot) ** (1 / days),
+                    places=12,
+                )
+
+        # The 30-day pace is the steepest of the three, so it is the trend.
+        factors = {w["lookback_days"]: w["daily_factor"] for w in trend["windows"]}
+        self.assertGreater(factors[30], factors[180])
+        self.assertGreater(factors[180], factors[365])
+        self.assertEqual(trend["selection"], "highest_daily_factor")
+        self.assertEqual(trend["lookback_days"], 30)
+        self.assertEqual(trend["start_date"], "2026-10-21")
+        self.assertEqual(trend["start_spot"], 49.6381)
         self.assertEqual(trend["end_date"], "2026-11-20")
-        # The trend ends at the aligned spot, the one the contracts use.
-        self.assertEqual(trend["end_spot"], 50.57642)
-        self.assertEqual(trend["days"], 182)
-        factor = (50.57642 / 45.7392) ** (1 / 182)
+        self.assertEqual(trend["days"], 30)
+        factor = (50.57642 / 49.6381) ** (1 / 30)
         self.assertAlmostEqual(trend["daily_factor"], factor, places=12)
 
         dec = self.contract(snapshot, "USDTRY", "USDTRYZ2026")
@@ -791,9 +822,10 @@ class QuirkTests(ReplayTestCase):
         self.assertTrue(any("XAU/TRY spot unavailable" in line for line in self.printed))
 
     def test_empty_trend_history_keeps_the_snapshot(self):
-        """Derived: the daily USD history window returns no rows."""
-        self.replay.fx_daily["USD"]["index"] = []
-        self.replay.fx_daily["USD"]["data"] = []
+        """Derived: every daily USD history window returns no rows."""
+        for recording in self.replay.fx_daily["USD"]:
+            recording["index"] = []
+            recording["data"] = []
         snapshot = self.build()
 
         usd = snapshot["markets"]["USDTRY"]
@@ -805,6 +837,29 @@ class QuirkTests(ReplayTestCase):
 
 
 class FailWithoutPublishingTests(ReplayTestCase):
+
+    def test_a_window_without_history_drops_out_of_the_comparison(self):
+        """Derived: the 30-day window, the steepest, returns no rows."""
+        thirty = self.replay.fx_daily["USD"][2]
+        self.assertEqual(thirty["start"], "2026-10-07")
+        thirty["index"] = []
+        thirty["data"] = []
+        snapshot = self.build()
+
+        trend = snapshot["markets"]["USDTRY"]["spot_trend"]
+        self.assertEqual(
+            trend["windows"][2], {"lookback_days": 30, "daily_factor": None}
+        )
+        # The steeper of the two windows left, 180 days, is used instead.
+        self.assertEqual(trend["lookback_days"], 180)
+        self.assertEqual(trend["start_date"], "2026-05-22")
+        self.assertAlmostEqual(
+            trend["daily_factor"], (50.57642 / 45.7392) ** (1 / 182), places=12
+        )
+        self.assertTrue(
+            any("30-day spot trend unavailable" in line for line in self.printed)
+        )
+        validate_snapshot(snapshot)
     def test_no_usable_usdtry_spot(self):
         """Derived: every USD 15-minute close is missing and ``.current`` has no last."""
         for row in self.replay.fx_15m["USD"]["data"]:

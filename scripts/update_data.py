@@ -34,7 +34,9 @@ import borsapy as bp  # noqa: E402  (must follow the placeholder)
 
 
 TROY_OUNCE_GRAMS = 31.1034768
-SPOT_TREND_LOOKBACK_DAYS = 180
+# The spot trend is measured over each of these windows (calendar days), and
+# the projection uses whichever gives the highest daily appreciation.
+SPOT_TREND_LOOKBACKS = (365, 180, 30)
 # borsapy's intraday spot bars, each stamped with its start.
 SPOT_BAR = timedelta(minutes=15)
 
@@ -499,24 +501,19 @@ def align_spot(
     return aligned
 
 
-def fetch_spot_trend(
+def fetch_spot_window(
     market: MarketConfig,
-    spot: dict[str, Any],
-    today: date,
-    lookback_days: int = SPOT_TREND_LOOKBACK_DAYS,
+    end_date: date,
+    end_spot: float,
+    lookback_days: int,
 ) -> dict[str, Any]:
-    """Average the spot's gross daily appreciation over the lookback window.
+    """Measure the spot's gross daily appreciation over one lookback window.
 
     The start is the last daily close on or before ``lookback_days`` calendar
-    days ago, so weekends and holidays stretch the window by the actual gap.
+    days before ``end_date``, so weekends and holidays stretch the window by
+    the actual gap.
     """
-    end_spot = finite_number(spot.get("last"))
-    if end_spot is None:
-        raise RuntimeError(f"No current {market.pair} spot to measure the trend")
-    updated_at = spot.get("updated_at")
-    end_date = date.fromisoformat(updated_at[:10]) if updated_at else today
     target = end_date - timedelta(days=lookback_days)
-
     frame = bp.FX(market.spot_asset).history(
         start=(target - timedelta(days=14)).isoformat(),
         end=(target + timedelta(days=1)).isoformat(),
@@ -544,6 +541,50 @@ def fetch_spot_trend(
         "daily_percent": compounded_yield_percent(factor, 1),
         "monthly_percent": compounded_yield_percent(factor, 30),
         "annualized_percent": compounded_yield_percent(factor, 365),
+    }
+
+
+def fetch_spot_trend(
+    market: MarketConfig,
+    spot: dict[str, Any],
+    today: date,
+    lookbacks: tuple[int, ...] = SPOT_TREND_LOOKBACKS,
+) -> dict[str, Any]:
+    """Measure the spot trend over each lookback and keep the steepest.
+
+    The top-level fields describe the window with the highest daily factor,
+    the one the projection uses; ``windows`` lists every lookback in order,
+    with ``daily_factor`` None for one whose history could not be read. A
+    window that fails only drops out of the comparison; the trend fails when
+    none of them can be measured.
+    """
+    end_spot = finite_number(spot.get("last"))
+    if end_spot is None:
+        raise RuntimeError(f"No current {market.pair} spot to measure the trend")
+    updated_at = spot.get("updated_at")
+    end_date = date.fromisoformat(updated_at[:10]) if updated_at else today
+
+    windows = []
+    for lookback_days in lookbacks:
+        try:
+            window = fetch_spot_window(market, end_date, end_spot, lookback_days)
+        except Exception as exc:
+            print(f"Warning: {market.pair} {lookback_days}-day spot trend unavailable: {exc}")
+            window = {"lookback_days": lookback_days, "daily_factor": None}
+        windows.append(window)
+
+    measured = [window for window in windows if window["daily_factor"] is not None]
+    if not measured:
+        raise RuntimeError(
+            f"No {market.pair} spot trend window could be measured "
+            f"({', '.join(f'{days}d' for days in lookbacks)})"
+        )
+    # max() keeps the first of equal factors, so a tie goes to the longer window.
+    chosen = max(measured, key=lambda window: window["daily_factor"])
+    return {
+        **chosen,
+        "selection": "highest_daily_factor",
+        "windows": windows,
         "source": "Daily close via borsapy FX history vs. current spot",
     }
 

@@ -528,12 +528,19 @@
             </div>
           </div>
 
+          <ol
+            class="trend-windows"
+            id="trend-windows"
+            aria-label="Daily appreciation over each lookback window"
+            hidden
+          ></ol>
+
           <div class="carry-formulas">
             <div class="formula-block">
-              <span>Daily appreciation</span>
+              <span id="trend-formula-label">Daily appreciation</span>
               <code
                 >(Spot today ÷ Spot
-                <span id="trend-lookback">180</span> days ago)<sup
+                <span id="trend-lookback">N</span> days ago)<sup
                   >1 ÷ days</sup
                 ></code
               >
@@ -579,10 +586,11 @@
             </table>
           </div>
           <p class="table-footnote" id="carry-footnote">
-            A projection, not a forecast. It assumes spot keeps rising at its
-            average daily pace, a short filled at the current bid, and 1,000 USD
-            per contract. Fees, taxes, and margin are ignored. The window starts
-            at the last daily close on or before 180 days ago.
+            A projection, not a forecast. It assumes spot keeps rising at the
+            highest of its average daily paces over the last 365, 180 and 30
+            days, a short filled at the current bid, and 1,000 USD per contract.
+            Fees, taxes, and margin are ignored. Each window starts at the last
+            daily close on or before that many days ago.
           </p>
         </section>
 
