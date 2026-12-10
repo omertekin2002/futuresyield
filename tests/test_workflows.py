@@ -9,8 +9,8 @@ The refresh installs only from a cached wheelhouse keyed on every dependency
 file, saved before the tests run, and the archive and the Pages build use it
 when it is there. Every job that builds the site installs holidays first, for
 the VİOP calendar build_site.sh writes.
-CI runs on every push, main included, and once a weekday after the end-of-day
-archive, and never gets a write scope. Only that scheduled run passes
+CI runs on pull requests, on pushes to main, and once a weekday after the
+end-of-day archive, and never gets a write scope. Only that scheduled run passes
 --expect-latest to the archive audit. actionlint (run in CI's static job)
 checks the syntax; this checks the design.
 

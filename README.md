@@ -765,16 +765,15 @@ without a browser.
 
 **Accessibility.** The smoke test also runs
 [axe-core](https://github.com/dequelabs/axe-core), bundled with
-`axe-playwright-python`, against the WCAG 2.1 A and AA rules. It audits the
-live view of each market, a past close with its banner, a comparison overlay
-with both legends and a tooltip showing, a tooltip opened from the keyboard on
-each chart, each yield period, a 390×844 mobile viewport, a selected maturity
-on desktop and on that mobile viewport with its inspector open, the
-inspector's comparison table and its "not listed" message on both, the
-History table and chart on both, with a chart point focused and with a
-Retry button for a close that failed to load, the stale-point
-key on desktop and mobile, a market whose charts are empty, and the
-load-error state. It fails on any serious or critical violation and lists each one's
+`axe-playwright-python`, against the WCAG 2.1 A and AA rules. On desktop it
+audits a selected maturity with its inspector open and a comparison overlay
+with both legends and a tooltip showing. Each other state is audited once, on
+a phone, where layout problems show first: the selected maturity, the
+inspector's comparison table and its "not listed" message, the History table
+and chart with a chart point focused and with a Retry button for a close that
+failed to load, the stale-point key, a market whose charts are empty, the
+delayed and unavailable status, the waiting-link notice, Copy link, a
+near-expiry contract and the archive coverage list. It fails on any serious or critical violation and lists each one's
 rule, impact, element and help text. As an automated check, it can't judge
 everything WCAG asks for, such as whether labels make sense.
 
@@ -946,11 +945,13 @@ comparison changes, and hides with the selection.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every pull request, on every push (`main`
-included), on demand, and once a weekday at 21:50 UTC (00:50 TRT), after the
+`.github/workflows/ci.yml` runs on every pull request, on every push to
+`main`, on demand, and once a weekday at 21:50 UTC (00:50 TRT), after the
 23:20 TRT Pages run has archived the day's close. So a direct commit to `main`
-or a new close that breaks the page fails CI the same day. It never deploys. It runs the updater tests
-offline on Python 3.10 and 3.12, checks `app.js` syntax with `node --check`,
+or a new close that breaks the page fails CI the same day. Pushes to other
+branches run through their pull request, so each commit is checked once. It
+never deploys. It runs the updater tests offline on Python 3.12, and on 3.10
+too (the oldest supported version) in the weekday and manual runs, checks `app.js` syntax with `node --check`,
 checks that `data/market.json` parses, validates it and
 `tests/fixtures/market.json` with `scripts/snapshot_schema.py`, and assembles
 the site with `scripts/build_site.sh` (after installing `holidays` for the
@@ -964,9 +965,12 @@ permissions stay per job, every action is on its Node 24 major, and every
 from its cached wheelhouse, saved before the tests run, and CI keeps running on
 pushes to `main` and on its weekday schedule with no write permission.
 A separate `smoke` job installs `requirements-dev.txt` (which pins `holidays`
-too, since the smoke test builds the site) and Chromium and runs
+too, since the smoke test builds the site) and Chromium's headless shell and runs
 `python -m unittest tests/e2e/test_dashboard_smoke.py -v`, including the
-accessibility audit.
+accessibility audit. On a pull request that changes only files the page never
+loads or builds from (Markdown, the updater, its tests and fixtures, the Pages
+workflow, the lock script), the smoke job skips its browser steps; pushes to
+`main`, the weekday run and manual runs always run it.
 
 The page locks itself to its own origin with a Content Security Policy, set by
 a `<meta http-equiv="Content-Security-Policy">` tag right after `charset` in
