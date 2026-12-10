@@ -2,7 +2,11 @@ name: CI
 
 on:
   pull_request:
+  # Pushes to main only: a branch with a pull request is already checked by
+  # its pull_request run, so a push trigger for every branch ran each commit
+  # twice. Use workflow_dispatch for a branch without a pull request.
   push:
+    branches: [main]
   workflow_dispatch:
   # Once a weekday after the end-of-day archive: pages.yml's 23:20 TRT
   # (20:20 UTC) run appends the day's close to data-history, and this run
@@ -29,7 +33,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12"]
+        # 3.12 is what pages.yml runs. 3.10, the oldest version the README
+        # supports, is checked once a weekday and on manual runs, not on every
+        # pull request and push.
+        python-version: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["3.10", "3.12"]' || '["3.12"]') }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -106,8 +113,30 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          # A pull request's merge commit and its base, to list what it changes.
+          fetch-depth: 2
+
+      # A pull request that changes only files the page never loads or builds
+      # from skips the browser steps below. Any other file, including a new
+      # one, runs them; so do pushes to main, the schedule and manual runs.
+      - name: Check whether the page could be affected
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          run=true
+          if [[ "$EVENT" == pull_request ]]; then
+            unused='^(.*\.md|LICENSE|\.gitignore|\.github/workflows/pages\.yml|requirements\.txt|requirements-borsapy\.txt|constraints-exclude\.txt|scripts/(update_data\.py|audit_history\.py|archive_snapshot\.py|archive_history\.sh|snapshot_schema\.py|lock_dependencies\.sh|tradingview_screener_stub\.py)|tests/(test_[^/]*\.py|borsapy_replay\.py|fixtures/borsapy/.*))$'
+            if ! git diff --name-only HEAD^1 HEAD | grep --quiet --extended-regexp --invert-match "$unused"; then
+              run=false
+              echo "Only files the page never uses changed; skipping the browser smoke test."
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
+        if: steps.changes.outputs.run == 'true'
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -117,21 +146,27 @@ jobs:
             constraints.txt
 
       - name: Install smoke-test dependencies
+        if: steps.changes.outputs.run == 'true'
         run: python -m pip install --requirement requirements-dev.txt --constraint constraints.txt
 
+      # --only-shell: the tests launch headless, which runs chromium-headless-shell,
+      # so the full Chromium build is never downloaded.
       - name: Install headless Chromium
-        run: python -m playwright install --with-deps chromium
+        if: steps.changes.outputs.run == 'true'
+        run: python -m playwright install --with-deps --only-shell chromium
 
       # Read-only checkout of the data-history branch by the script pages.yml
       # uses. Only a missing branch is skipped (ls-remote exits 2, and the
       # script prints no directory); any other error fails.
       - name: Fetch archived end-of-day snapshots
         id: archive
+        if: steps.changes.outputs.run == 'true'
         run: |
           dir=$(bash scripts/fetch_history.sh "$RUNNER_TEMP/data-history")
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Run dashboard smoke test
+        if: steps.changes.outputs.run == 'true'
         env:
           VADE_ARCHIVE_DIR: ${{ steps.archive.outputs.dir }}
         run: python -m unittest tests/e2e/test_dashboard_smoke.py -v
