@@ -18,8 +18,9 @@ redeployed by GitHub Actions every hour during VİOP trading hours on weekdays,
 - Official contract maturity date and calendar days remaining
 - Responsive price and implied-yield curves plus the full contract board
 - Daily, 30-day monthly, and 365-day annualized yields in the chart and contract table
-- For USD/TRY, the spot's average daily appreciation over the last 180 days and
-  the expected profit from shorting each contract at the bid
+- For USD/TRY, the spot's average daily appreciation over the last 365, 180
+  and 30 days, and the expected profit from shorting each contract at the bid
+  if spot keeps rising at the highest of those three paces
 - Snapshot age, delayed-data and market-closed states, and one-click refresh
 - Any archived end-of-day close, browsable from the **View** menu
 - Any earlier archived close overlaid on both curves, with price and yield deltas
@@ -276,17 +277,25 @@ are recounted from their own session (see **Dated to its session** below).
 The short-carry section projects spot forward at its recent pace and compares
 that with the price a short could sell at today:
 
-- **Daily appreciation** = `(spot today / spot 180 days ago)^(1 / days)`. The
-  start is the last daily close on or before 180 calendar days ago, so the
-  window is exactly 180 days unless that date was a weekend or holiday, in which
-  case the exponent uses the actual gap.
+- **Daily appreciation** is measured over three lookback windows, N = 365, 180
+  and 30 days: `(spot today / spot N days ago)^(1 / days)`. Each window starts
+  at the last daily close on or before N calendar days ago, so it is exactly N
+  days unless that date was a weekend or holiday, in which case the exponent
+  uses the actual gap.
+- The projection uses the **highest** of the three daily rates. The snapshot's
+  `spot_trend` holds that window's fields (`lookback_days`, `start_date`,
+  `start_spot`, `days`, `daily_factor`, …), `selection: "highest_daily_factor"`,
+  and `windows`, all three windows in order of lookback. A window whose history
+  cannot be read is listed with `daily_factor: null` and left out of the
+  comparison. Closes archived before this change have a single 180-day trend
+  and no `windows`.
 - **Expected spot at maturity** = `spot today × daily appreciation^(days left)`
 - **Expected profit** = `(bid − expected spot at maturity) × 1,000` TRY per
   contract, since one VİOP USD/TRY contract is 1,000 USD.
 
 Contracts without a bid show no profit. The projection ignores fees, taxes, and
-margin and is not a forecast. If the 180-day history cannot be fetched, the
-rest of the snapshot still publishes without the projection.
+margin and is not a forecast. If none of the three windows' history can be
+fetched, the rest of the snapshot still publishes without the projection.
 
 ## History
 
@@ -583,7 +592,7 @@ gram). Times are ISO 8601 with an offset, as the snapshot stores them.
 | `stale` | `true` if the contract last traded before the market's latest quote day, as the board's **stale** tag |
 | `premium_percent` | Last price against spot, in percent |
 | `yield_1d_percent`, `yield_30d_percent`, `yield_365d_percent` | Compounded implied yield over 1, 30 and 365 days, in percent |
-| `expected_spot_at_maturity` | USD/TRY only: spot projected at its 180-day pace to maturity, in `spot_unit` |
+| `expected_spot_at_maturity` | USD/TRY only: spot projected to maturity at the highest of its 365-, 180- and 30-day paces, in `spot_unit` |
 | `expected_short_profit_try` | USD/TRY only: expected profit from shorting one contract at the bid, in TRY |
 | `compare_market_date` | With a comparison: the compared close's date |
 | `compare_last`, `compare_bid`, `compare_ask` | The same maturity's prices on the compared close, matched by maturity month |
@@ -756,16 +765,15 @@ without a browser.
 
 **Accessibility.** The smoke test also runs
 [axe-core](https://github.com/dequelabs/axe-core), bundled with
-`axe-playwright-python`, against the WCAG 2.1 A and AA rules. It audits the
-live view of each market, a past close with its banner, a comparison overlay
-with both legends and a tooltip showing, a tooltip opened from the keyboard on
-each chart, each yield period, a 390×844 mobile viewport, a selected maturity
-on desktop and on that mobile viewport with its inspector open, the
-inspector's comparison table and its "not listed" message on both, the
-History table and chart on both, with a chart point focused and with a
-Retry button for a close that failed to load, the stale-point
-key on desktop and mobile, a market whose charts are empty, and the
-load-error state. It fails on any serious or critical violation and lists each one's
+`axe-playwright-python`, against the WCAG 2.1 A and AA rules. On desktop it
+audits a selected maturity with its inspector open and a comparison overlay
+with both legends and a tooltip showing. Each other state is audited once, on
+a phone, where layout problems show first: the selected maturity, the
+inspector's comparison table and its "not listed" message, the History table
+and chart with a chart point focused and with a Retry button for a close that
+failed to load, the stale-point key, a market whose charts are empty, the
+delayed and unavailable status, the waiting-link notice, Copy link, a
+near-expiry contract and the archive coverage list. It fails on any serious or critical violation and lists each one's
 rule, impact, element and help text. As an automated check, it can't judge
 everything WCAG asks for, such as whether labels make sense.
 
@@ -817,7 +825,8 @@ unusual point can be checked without reading across the board:
   `(price / spot − 1) × 100`, daily factor `(price / spot)^(1 / days left)`,
   and the 1D, 30D and 365D yields `(factor^n − 1) × 100`, with the period the
   yield chart shows marked **In chart**.
-- **Short carry,** USD/TRY only: the 180-day trend's window and daily
+- **Short carry,** USD/TRY only: the trend window in use (the highest of the
+  365-, 180- and 30-day paces) and its daily
   appreciation, expected spot `spot × daily appreciation^(days left)` and
   expected profit `(bid − expected spot) × 1,000` TRY.
 - **Comparison,** only while a comparison close is on: a table with a row
@@ -936,11 +945,13 @@ comparison changes, and hides with the selection.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every pull request, on every push (`main`
-included), on demand, and once a weekday at 21:50 UTC (00:50 TRT), after the
+`.github/workflows/ci.yml` runs on every pull request, on every push to
+`main`, on demand, and once a weekday at 21:50 UTC (00:50 TRT), after the
 23:20 TRT Pages run has archived the day's close. So a direct commit to `main`
-or a new close that breaks the page fails CI the same day. It never deploys. It runs the updater tests
-offline on Python 3.10 and 3.12, checks `app.js` syntax with `node --check`,
+or a new close that breaks the page fails CI the same day. Pushes to other
+branches run through their pull request, so each commit is checked once. It
+never deploys. It runs the updater tests offline on Python 3.12, and on 3.10
+too (the oldest supported version) in the weekday and manual runs, checks `app.js` syntax with `node --check`,
 checks that `data/market.json` parses, validates it and
 `tests/fixtures/market.json` with `scripts/snapshot_schema.py`, and assembles
 the site with `scripts/build_site.sh` (after installing `holidays` for the
@@ -954,9 +965,12 @@ permissions stay per job, every action is on its Node 24 major, and every
 from its cached wheelhouse, saved before the tests run, and CI keeps running on
 pushes to `main` and on its weekday schedule with no write permission.
 A separate `smoke` job installs `requirements-dev.txt` (which pins `holidays`
-too, since the smoke test builds the site) and Chromium and runs
+too, since the smoke test builds the site) and Chromium's headless shell and runs
 `python -m unittest tests/e2e/test_dashboard_smoke.py -v`, including the
-accessibility audit.
+accessibility audit. On a pull request that changes only files the page never
+loads or builds from (Markdown, the updater, its tests and fixtures, the Pages
+workflow, the lock script), the smoke job skips its browser steps; pushes to
+`main`, the weekday run and manual runs always run it.
 
 The page locks itself to its own origin with a Content Security Policy, set by
 a `<meta http-equiv="Content-Security-Policy">` tag right after `charset` in
@@ -979,7 +993,7 @@ of resource, must be added to the policy deliberately.
 - USD/TRY and EUR/TRY spot use borsapy's 15-minute FX history with `.current`
   as a fallback. XAU/TRY combines 15-minute XAU/USD and USD/TRY data into a
   TRY-per-gram reference, with `FX("gram-altin").current` as a fallback.
-- The 180-day USD/TRY reference uses borsapy's daily FX history
+- The 365-, 180- and 30-day USD/TRY trends use borsapy's daily FX history
   (`FX("USD").history(...)`, sourced from canlidoviz).
 - The dashboard polls its deployed JSON every minute, while the published
   snapshot is rebuilt every hour on weekdays, 09:20–23:20 Istanbul time,

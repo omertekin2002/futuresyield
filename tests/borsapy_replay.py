@@ -69,8 +69,12 @@ class BorsapyReplay:
     def __init__(self) -> None:
         # FX(asset).history(period="1g", interval="15m"), keyed by asset.
         self.fx_15m: dict[str, dict[str, Any]] = load_fixture("fx_history_15m.json")
-        # FX(asset).history(start=..., end=...) daily closes, keyed by asset.
-        self.fx_daily: dict[str, dict[str, Any]] = load_fixture("fx_history_daily.json")
+        # FX(asset).history(start=..., end=...) daily closes, keyed by asset:
+        # one recording per window the updater asks for, each with its own
+        # ``start`` and ``end``.
+        self.fx_daily: dict[str, list[dict[str, Any]]] = load_fixture(
+            "fx_history_daily.json"
+        )
         # FX(asset).current, keyed by asset; update_time is a naive Timestamp.
         self.fx_current: dict[str, dict[str, Any]] = load_fixture("fx_current.json")
         # VIOP().futures: {"columns", "dtypes", "records"}.
@@ -125,16 +129,12 @@ class BorsapyReplay:
                         raise replay.unrecorded_call(call)
                     return frame_from_recording(replay.fx_15m[self.asset])
                 if period is None and interval is None and start and end:
-                    if self.asset not in replay.fx_daily:
-                        raise replay.unrecorded_call(call)
-                    frame = frame_from_recording(replay.fx_daily[self.asset])
-                    # Serve only recorded rows whose day is inside the requested
-                    # window (borsapy includes the end day), so a shifted window
-                    # can't silently get the recorded closes.
-                    days = frame.index.normalize()
-                    return frame[
-                        (days >= pd.Timestamp(start)) & (days <= pd.Timestamp(end))
-                    ]
+                    # Only the exact window recorded is served, so a shifted
+                    # window can't silently get another window's closes.
+                    for recording in replay.fx_daily.get(self.asset, []):
+                        if (recording["start"], recording["end"]) == (start, end):
+                            return frame_from_recording(recording)
+                    raise replay.unrecorded_call(call)
                 raise replay.unrecorded_call(call)
 
             @property

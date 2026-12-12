@@ -10,7 +10,7 @@ updater's clock to 22:30 Istanbul time that day.
 | File | borsapy call | Kept |
 | --- | --- | --- |
 | `fx_history_15m.json` | `bp.FX(a).history(period="1g", interval="15m")` for `USD`, `EUR`, `XAU` | The last 2 bars of 19 Nov, the first 3 and last 3 bars of 20 Nov, and the bars that hold the futures' last trades: 17:45–18:15 for every asset (USD/TRY and gold last traded at 18:09) and 15:30 for `EUR` (EUR/TRY last traded at 15:35). Index name, time zone and every column as returned. |
-| `fx_history_daily.json` | `bp.FX("USD").history(start="2026-05-10", end="2026-05-25")` | Every row. That is the window the updater asks for on 20 Nov (180 days back is 24 May, minus 14 days, plus 1). The index is tz-naive, as returned. |
+| `fx_history_daily.json` | `bp.FX("USD").history(start=..., end=...)` for the three windows the updater asks for on 20 Nov: `2025-11-06`–`2025-11-21` (365 days back is 20 Nov 2025), `2026-05-10`–`2026-05-25` (180 days back is 24 May) and `2026-10-07`–`2026-10-22` (30 days back is 21 Oct), each the target minus 14 days to the target plus 1 | Every row, one recording per window with its `start` and `end`; the replay serves only those exact calls. The index is tz-naive, as returned. The 365- and 30-day windows were fetched on 8 Dec 2026; completed daily closes don't change upstream. |
 | `fx_current.json` | `bp.FX(a).current` for `USD`, `EUR`, `gram-altin` | Every key. `update_time` is a naive `pandas.Timestamp` upstream, stored as its ISO string. |
 | `viop_futures.json` | `bp.VIOP().futures` | Columns, dtypes, and every USDTRY, EURTRY and XAUTRYM row, including the weekly `TM_F_USDTRY261126` that the updater must ignore, plus two unrelated stock rows (`F_ENJSA1226`, `F_PETKM1226`). 150 other stock and index rows dropped. |
 | `viop_contracts.json` | `bp.viop_contracts(s, full_info=True)` for `USDTRY`, `EURTRY`, `XAUTRY` | Every record, including the continuous `…1!` and `…2!` entries. |
@@ -31,7 +31,8 @@ Quirks in the real data that the tests rely on:
   The replay keeps that split: `wait_for_quote` returns every quote without
   its time, and the recorded `timestamp` reaches the stream's cache a couple
   of `get_quote` polls later. Some quotes carry `ask` as an integer.
-- The daily history includes Mon 25 May, after the 180-day target.
+- The 180-day history includes Mon 25 May, after its target, and the 365-day
+  history includes Sat 15 Nov 2025, a weekend row.
 
 Every other quirk and drift case (a missing `bid`, malformed numbers, an
 expired contract, renamed columns and so on) is derived in the test by
@@ -54,12 +55,13 @@ for asset in ("USD", "EUR", "XAU"):
     print(frame.tail(8).to_json(orient="split", date_format="iso"))
 
 today = datetime.date.today()          # the snapshot's spot date
-target = today - datetime.timedelta(days=180)
-daily = bp.FX("USD").history(
-    start=(target - datetime.timedelta(days=14)).isoformat(),
-    end=(target + datetime.timedelta(days=1)).isoformat(),
-)
-print(daily.to_json(orient="split", date_format="iso"))
+for lookback in (365, 180, 30):
+    target = today - datetime.timedelta(days=lookback)
+    daily = bp.FX("USD").history(
+        start=(target - datetime.timedelta(days=14)).isoformat(),
+        end=(target + datetime.timedelta(days=1)).isoformat(),
+    )
+    print(lookback, daily.to_json(orient="split", date_format="iso"))
 
 for asset in ("USD", "EUR", "gram-altin"):
     print(asset, bp.FX(asset).current)

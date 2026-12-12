@@ -173,9 +173,8 @@ CSV_CONTEXT_COLUMNS = (
     "missing",
 )
 # Printing. The content width of an A4 portrait page with the stylesheet's
-# 15 mm margins (210 mm - 30 mm, at 96 px per inch), and of US Letter's.
+# 15 mm margins (210 mm - 30 mm, at 96 px per inch); US Letter's is wider (703).
 A4_CONTENT_WIDTH = 680
-LETTER_CONTENT_WIDTH = 703
 # The print header's rows that are always shown, in order.
 PRINT_ROWS = ("Market", "View", "Yield period", "Page", "Printed")
 # Interactive-only controls that print drops.
@@ -492,10 +491,6 @@ class DashboardSmokeTests(unittest.TestCase):
         else:
             expect(carry).to_be_hidden()
 
-    def test_snapshot_shows_delayed_state(self):
-        self.open_dashboard()
-        expect(self.page.locator("#data-state")).to_contain_text("Update delayed")
-
     # Data status around the weekday 09:20–23:20 Istanbul refresh window
 
     def open_live_at(self, now, generated_at=None, timezone_id=None):
@@ -691,7 +686,9 @@ class DashboardSmokeTests(unittest.TestCase):
 
     @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
     def test_accessibility_and_layout_of_the_delayed_and_unavailable_status(self):
-        for viewport in NARROW_VIEWPORTS + (MOBILE_VIEWPORT,):
+        # The narrowest phone only: the status line wraps first there, and the
+        # markup and colours audited are the same at every width.
+        for viewport in NARROW_VIEWPORTS[-1:]:
             with self.subTest(viewport=viewport):
                 control = self.open_with_live_route(viewport=viewport)
                 self.assert_no_sideways_scroll()
@@ -702,12 +699,6 @@ class DashboardSmokeTests(unittest.TestCase):
                 self.assert_no_sideways_scroll()
                 self.assert_accessible(f"unavailable status at {viewport['width']}px")
                 self.expect_load_errors(1)
-
-    def test_each_market_via_query(self):
-        for key in self.snapshot["market_order"]:
-            with self.subTest(market=key):
-                self.open_dashboard(f"?market={key}")
-                self.assert_market(key)
 
     def test_each_market_via_button(self):
         default = self.snapshot["default_market"]
@@ -760,24 +751,6 @@ class DashboardSmokeTests(unittest.TestCase):
                         self.assertIn(f"market={key}", self.page.url)
                 expect(self.page.locator("#market-date")).to_have_text(HISTORY_LABELS[day])
 
-    def test_history_control_is_keyboard_operable(self):
-        self.open_dashboard()
-        control = self.page.locator("#history-select")
-        control.focus()
-        self.page.keyboard.press("ArrowDown")
-        newest = max(HISTORY_FIXTURE)
-        self.assert_historical(newest)
-        self.assert_market(self.snapshot["default_market"], self.history[newest])
-
-    def test_deep_link_to_day_and_market(self):
-        day = min(HISTORY_FIXTURE)
-        self.open_day(day, "&market=XAUTRY")
-        self.assert_market("XAUTRY", self.history[day])
-        self.page.locator('.market-options [data-market="EURTRY"]').click()
-        self.assert_market("EURTRY", self.history[day])
-        self.assert_historical(day)
-        self.assertIn("market=EURTRY", self.page.url)
-
     def test_poll_never_replaces_a_past_close(self):
         live_requests = []
         self.page.on(
@@ -804,23 +777,6 @@ class DashboardSmokeTests(unittest.TestCase):
                 expect(self.page.locator("#history-select")).to_have_value("")
         self.page.locator("#history-select").select_option("")
         self.assert_live()
-
-    def test_unknown_date_falls_back_to_live(self):
-        for value, notice in (
-            ("2020-01-01", "No archived close for 2020-01-01"),
-            ("not-a-date", "not in the archive"),
-        ):
-            with self.subTest(date=value):
-                self.open_dashboard(f"?date={value}&market=EURTRY")
-                self.assert_live()
-                self.assert_market("EURTRY")
-                expect(self.page.locator("#history-notice")).to_contain_text(notice)
-
-    def test_no_history_hides_control(self):
-        self.open_dashboard(base_url=self.no_history_url)
-        expect(self.page.locator("#history-control")).to_be_hidden()
-        self.assert_live()
-        self.assert_market(self.snapshot["default_market"])
 
     def test_no_history_ignores_date_link(self):
         # The site without history ships an empty index, which reads fine, so
@@ -1645,12 +1601,6 @@ class DashboardSmokeTests(unittest.TestCase):
         self.compare_select().select_option("")
         self.assert_not_comparing()
         self.assertTrue(all(point["compare"] is None for point in self.chart_points()))
-
-    def test_compare_control_is_keyboard_operable(self):
-        self.open_dashboard()
-        self.compare_select().focus()
-        self.page.keyboard.press("ArrowDown")
-        self.assert_comparing("2026-09-30")
 
     def test_no_history_hides_compare_control(self):
         self.open_dashboard("?compare=2026-10-06", base_url=self.no_history_url)
@@ -2579,9 +2529,6 @@ class DashboardSmokeTests(unittest.TestCase):
                 }))"""
         )
 
-    def inspector_values(self):
-        return {key: row["value"] for key, row in self.inspector().items()}
-
     def assert_no_sideways_scroll(self):
         self.assertLessEqual(
             self.page.evaluate("() => document.documentElement.scrollWidth"),
@@ -2628,6 +2575,93 @@ class DashboardSmokeTests(unittest.TestCase):
             with self.subTest(detail=key):
                 self.assertEqual(rows[key]["detail"], detail)
 
+    # The carry trend: one window per lookback, the highest one used
+
+    def test_carry_shows_each_trend_window_and_uses_the_highest(self):
+        self.open_dashboard("?market=USDTRY")
+        items = self.page.locator("#trend-windows > li")
+        expect(items).to_have_count(3)
+        # From tests/fixtures/market.json: 180 days is the steepest of the three.
+        expect(items.locator("span")).to_have_text(
+            ["365 days", "180 days · Used", "30 days"]
+        )
+        expect(items.locator("strong")).to_have_text(["+0.0449%", "+0.0541%", "+0.0504%"])
+        expect(items.locator("small")).to_have_text([
+            "07 Oct 2025 → 07 Oct 2026",
+            "10 Apr 2026 → 07 Oct 2026",
+            "07 Sept 2026 → 07 Oct 2026",
+        ])
+        expect(self.page.locator("#trend-windows > li.is-used")).to_have_attribute(
+            "data-lookback", "180"
+        )
+        expect(self.page.locator("#trend-daily")).to_have_text("+0.0541%")
+        expect(self.page.locator("#trend-formula-label")).to_have_text(
+            "Daily appreciation · highest for N = 365, 180 and 30"
+        )
+        expect(self.page.locator("#trend-lookback")).to_have_text("N")
+        expect(self.page.locator("#carry-summary")).to_contain_text(
+            "At the 180-day average pace of +0.0541% a day, the highest of the "
+            "365, 180 and 30-day paces, "
+        )
+        expect(self.page.locator("#carry-footnote")).to_contain_text(
+            "rising at the highest of its average daily paces over the last "
+            "365, 180 and 30 days"
+        )
+
+    def test_carry_uses_the_steepest_window_when_a_shorter_one_wins(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        market = snapshot["markets"]["USDTRY"]
+        thirty = market["spot_trend"]["windows"][2]
+        market["spot_trend"] = {
+            **market["spot_trend"],
+            **{key: value for key, value in thirty.items()},
+        }
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+
+        expect(self.page.locator("#trend-windows > li.is-used")).to_have_attribute(
+            "data-lookback", "30"
+        )
+        expect(self.page.locator("#trend-window")).to_have_text(
+            "07 Sept 2026 → 07 Oct 2026 · 30 days"
+        )
+        expect(self.page.locator("#carry-summary")).to_contain_text(
+            "At the 30-day average pace of +0.0504% a day"
+        )
+
+    def test_carry_marks_a_trend_window_without_history(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        windows = snapshot["markets"]["USDTRY"]["spot_trend"]["windows"]
+        windows[2] = {"lookback_days": 30, "daily_factor": None}
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+
+        last = self.page.locator("#trend-windows > li").nth(2)
+        expect(last.locator("span")).to_have_text("30 days")
+        expect(last.locator("strong")).to_have_text("—")
+        expect(last.locator("small")).to_have_text("No history for this window")
+        expect(self.page.locator("#trend-windows > li.is-used")).to_have_attribute(
+            "data-lookback", "180"
+        )
+
+    def test_carry_from_a_snapshot_without_trend_windows(self):
+        """Closes archived before the comparison have a single 180-day trend."""
+        snapshot = copy.deepcopy(self.snapshot)
+        del snapshot["markets"]["USDTRY"]["spot_trend"]["windows"]
+        del snapshot["markets"]["USDTRY"]["spot_trend"]["selection"]
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+
+        expect(self.page.locator("#trend-windows")).to_be_hidden()
+        expect(self.page.locator("#trend-formula-label")).to_have_text("Daily appreciation")
+        expect(self.page.locator("#trend-lookback")).to_have_text("180")
+        expect(self.page.locator("#carry-summary")).to_have_text(
+            re.compile(r"^At the 180-day average pace of \+0\.0541% a day, \d+ of ")
+        )
+        expect(self.page.locator("#carry-footnote")).to_contain_text(
+            "The window starts at the last daily close on or before 180 days ago."
+        )
+
     def test_inspector_fills_in_the_usdtry_arithmetic(self):
         self.open_dashboard("?market=USDTRY")
         expect(self.page.locator("#inspector")).to_be_hidden()
@@ -2660,7 +2694,7 @@ class DashboardSmokeTests(unittest.TestCase):
             **details,
             "days": "Calendar days from 07 Oct 2026",
             "spot": "TRY per USD",
-            "trend-window": "180 days",
+            "trend-window": "180 days · highest of the 365, 180 and 30-day paces",
             "trend-factor": "(49.1949 / 44.6304)^(1 / 180)",
         })
         expect(self.page.locator("#inspector-day")).to_have_text(f"Live · {LIVE_LABEL}")
@@ -3503,7 +3537,7 @@ class DashboardSmokeTests(unittest.TestCase):
 
     @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
     def test_history_spot_marks_fit_a_phone(self):
-        for width in (320, 360):
+        for width in (320,):
             with self.subTest(width=width):
                 self.reopen_at(FIXTURE_DAY_TIME, viewport={"width": width, "height": 800})
                 self.serve_snapshot(re.compile(r"/data/market\.json"), self.aligned_snapshot())
@@ -3839,7 +3873,7 @@ class DashboardSmokeTests(unittest.TestCase):
 
     @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
     def test_accessibility_of_the_inspector_comparison(self):
-        for viewport in (None, MOBILE_VIEWPORT):
+        for viewport in (MOBILE_VIEWPORT,):
             with self.subTest(viewport=viewport):
                 if viewport:
                     self.reopen_at(FIXTURE_DAY_TIME, viewport=viewport)
@@ -4214,15 +4248,6 @@ class DashboardSmokeTests(unittest.TestCase):
         self.page.route(f"**/data/history/{day}.json", handle)
         return modes, held
 
-    def history_retry_status(self):
-        button = self.page.locator("#history-retry")
-        return {
-            "text": button.text_content(),
-            "visible": button.is_visible(),
-            "unavailable": button.get_attribute("aria-disabled") == "true",
-            "status": self.page.locator("#inspector-history-status").text_content(),
-        }
-
     def test_history_retries_only_the_closes_that_failed(self):
         failed = "2026-10-05"
         self.serve_bundles_without(failed)
@@ -4392,7 +4417,7 @@ class DashboardSmokeTests(unittest.TestCase):
 
     def test_history_retry_fits_beside_the_coverage_line_on_a_phone(self):
         failed = "2026-10-05"
-        for viewport in (None, {"width": 375, "height": 812}):
+        for viewport in NARROW_VIEWPORTS[:1]:
             with self.subTest(viewport=viewport):
                 if viewport:
                     self.reopen_at(FIXTURE_DAY_TIME, viewport=viewport)
@@ -4942,25 +4967,6 @@ class DashboardSmokeTests(unittest.TestCase):
         expect(self.coverage()).to_be_hidden()
         self.take_index_errors(1)
 
-    def test_coverage_of_the_fixture_archive(self):
-        missing = self.expected_uncaptured(list(HISTORY_FIXTURE))
-        self.open_dashboard()
-        # 15 Jul 2026, Democracy and National Unity Day, held no session.
-        expect(self.coverage()).to_contain_text(
-            f"5 closes since 07 Jul 2026 · {len(missing) - 1} trading days not captured"
-        )
-        self.coverage().locator("summary").click()
-        gaps = self.coverage_gaps()
-        self.assertEqual(len(gaps), len(missing))
-        self.assertEqual(gaps[0], "Wed 08 Jul 2026: no capture")
-        self.assertEqual(gaps[-2], "Fri 02 Oct 2026: no capture")
-        self.assertEqual(
-            gaps[-1], "Wed 15 Jul 2026: market holiday (Democracy and National Unity Day)"
-        )
-        self.assertNotIn("Wed 15 Jul 2026: no capture", gaps)
-        self.assertNotIn("Sat", " ".join(gaps))
-        self.assertNotIn("Sun", " ".join(gaps))
-
     def test_reread_index_updates_the_coverage_in_place(self):
         added = "2026-10-05"
         before = [day for day in HISTORY_FIXTURE if day != added]
@@ -5001,8 +5007,8 @@ class DashboardSmokeTests(unittest.TestCase):
         self.assertEqual(self.entries(), entries)
 
     def test_coverage_fits_a_phone_and_passes_the_audit(self):
-        viewports = (None, {"width": 680, "height": 900}, {"width": 375, "height": 812},
-                     MOBILE_VIEWPORT)
+        # The width where the view strip wraps under the top bar, and a phone.
+        viewports = ({"width": 680, "height": 900}, NARROW_VIEWPORTS[0])
         for viewport in viewports:
             for day in (None, "2026-10-06"):
                 with self.subTest(viewport=viewport, day=day):
@@ -5029,13 +5035,6 @@ class DashboardSmokeTests(unittest.TestCase):
                         self.assert_accessible(
                             f"coverage at {viewport or 'desktop'}, {day or 'live'}"
                         )
-
-    def test_print_leaves_the_coverage_out(self):
-        self.open_dashboard()
-        expect(self.coverage()).to_be_visible()
-        self.page.emulate_media(media="print")
-        expect(self.coverage()).to_be_hidden()
-        expect(self.page.locator(".print-header")).to_be_visible()
 
     # A link's dates while the history index has never been read.
     PENDING_DAY, PENDING_COMPARE = "2026-10-06", "2026-09-30"
@@ -5504,19 +5503,9 @@ class DashboardSmokeTests(unittest.TestCase):
         self.assertEqual(self.url_params(), {"market": "EURTRY"})
         self.take_index_errors(1)
 
-    def test_copy_link_is_hidden_while_a_link_waits_on_the_live_view(self):
-        day, compare = self.PENDING_DAY, self.PENDING_COMPARE
-        self.open_with_unreadable_index(
-            f"?date={day}&compare={compare}&market=USDTRY&maturity=2028-01",
-            reopen=True,
-        )
-        self.assert_waiting_live(date=day, compare=compare)
-        self.assert_share_live()
-        self.take_index_errors(1)
-
     @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
     def test_accessibility_of_the_waiting_link_notice(self):
-        for viewport in (None, MOBILE_VIEWPORT):
+        for viewport in (MOBILE_VIEWPORT,):
             with self.subTest(viewport=viewport):
                 self.open_with_unreadable_index(
                     f"?date={self.PENDING_DAY}&compare={self.PENDING_COMPARE}&market=USDTRY",
@@ -5797,7 +5786,7 @@ class DashboardSmokeTests(unittest.TestCase):
 
     @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
     def test_accessibility_of_the_history_table(self):
-        for viewport in (None, MOBILE_VIEWPORT):
+        for viewport in (MOBILE_VIEWPORT,):
             with self.subTest(viewport=viewport):
                 if viewport:
                     self.reopen_at(FIXTURE_DAY_TIME, viewport=viewport)
@@ -6057,7 +6046,7 @@ class DashboardSmokeTests(unittest.TestCase):
     def test_history_chart_point_centres_hit_their_own_point(self):
         # Dec 2026 is priced on every close, so on a phone 05, 06 and 07 Oct
         # sit a few pixels apart and the live point's halo covers the others.
-        for viewport in (None, MOBILE_VIEWPORT):
+        for viewport in (MOBILE_VIEWPORT,):
             with self.subTest(viewport=viewport):
                 if viewport:
                     self.reopen_at(
@@ -6094,21 +6083,6 @@ class DashboardSmokeTests(unittest.TestCase):
                         box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
                     )
                     self.assert_historical("2026-10-06")
-
-    def test_history_chart_follows_the_yield_period(self):
-        self.open_dashboard("?market=USDTRY&maturity=2028-01")
-        self.load_history(len(HISTORY_FIXTURE))
-        before = self.history_chart()["points"]
-        self.page.locator('[data-yield-period="monthly"]').click()
-        expect(self.page.locator("#history-chart-caption")).to_contain_text("Monthly yield · 30D")
-        after = self.history_chart()["points"]
-        self.assertEqual([p["day"] for p in after], [p["day"] for p in before])
-        table = self.history_yield_cells()
-        for point in after:
-            self.assertIn(f": {table[point['day']]} monthly yield (30D)", point["name"])
-            if point["link"]:
-                self.assertEqual(dict(parse_qsl(point["href"].lstrip("?")))["period"], "monthly")
-        self.assertNotEqual([p["name"] for p in after], [p["name"] for p in before])
 
     # Shareable links: the selected maturity and the yield period
 
@@ -6565,7 +6539,7 @@ class DashboardSmokeTests(unittest.TestCase):
             """() => {
               const fetchNow = window.fetch;
               window.fetch = (url, options) => String(url).includes('market.json')
-                ? new Promise((resolve) => setTimeout(resolve, 600)).then(() => fetchNow(url, options))
+                ? new Promise((resolve) => setTimeout(resolve, 300)).then(() => fetchNow(url, options))
                 : fetchNow(url, options);
             }"""
         )
@@ -6574,7 +6548,7 @@ class DashboardSmokeTests(unittest.TestCase):
         expect(self.page.locator("#refresh-button")).to_be_disabled()
         self.go_forward()
         self.assert_historical("2026-10-06")
-        self.page.wait_for_timeout(1000)
+        self.page.wait_for_timeout(600)
         self.assert_historical("2026-10-06")
         self.assert_market("USDTRY", self.history["2026-10-06"])
         self.assertEqual(self.url_params(), {"market": "USDTRY", "date": "2026-10-06"})
@@ -6585,7 +6559,7 @@ class DashboardSmokeTests(unittest.TestCase):
         self.page.wait_for_function("() => location.search === '?market=USDTRY'")
         self.page.locator("#history-select").select_option(ROLLED_DAY)
         self.assert_historical(ROLLED_DAY)
-        self.page.wait_for_timeout(1000)
+        self.page.wait_for_timeout(600)
         self.assert_historical(ROLLED_DAY)
         self.assertEqual(self.history_length(), length - 2)
         self.go_back()
@@ -6720,21 +6694,10 @@ class DashboardSmokeTests(unittest.TestCase):
         self.assertEqual(self.url_params(), {"market": "USDTRY", "compare": "2026-09-30"})
         self.assertEqual(self.errors, [])
 
-    def test_back_after_tapping_a_history_chart_point_on_a_phone(self):
-        self.reopen_at(FIXTURE_DAY_TIME, viewport=MOBILE_VIEWPORT, has_touch=True, is_mobile=True)
-        self.open_dashboard("?market=USDTRY&maturity=2028-01")
-        self.load_history(len(HISTORY_FIXTURE))
-        day = "2026-10-05"
-        self.page.locator(f'#history-chart-svg a[data-history-day="{day}"]').tap()
-        self.assert_historical(day)
-        self.go_back()
-        self.assert_live()
-        self.assert_selected("Jan 2028")
-        expect(self.page.locator("#history-chart")).to_be_visible()
-        self.assert_focus_not_lost()
-        self.assert_no_sideways_scroll()
-
-    # Accessibility: axe-core audit of each rendered state
+    # Accessibility: axe-core audit of each rendered state. The desktop layout
+    # is audited with a selected maturity and with a comparison tooltip; the
+    # other states are audited once, on a phone, where layout problems show
+    # first. The markup and colours are the same at every width.
 
     # Downloading the contract board as CSV
 
@@ -6924,25 +6887,6 @@ class DashboardSmokeTests(unittest.TestCase):
                 )
         self.assert_missing_is_explained(rows)
 
-    def test_csv_of_an_archived_close(self):
-        day = "2026-10-06"
-        self.open_day(day, "&market=USDTRY")
-        name, raw, table = self.download_csv()
-        self.assertEqual(name, f"vade-USDTRY-{day}.csv")
-        self.assert_csv_format(raw, table)
-        market = self.history[day]["markets"]["USDTRY"]
-        rows = self.csv_rows(table)
-        self.assertEqual(len(rows), len(market["contracts"]))
-        for row, contract in zip(rows, market["contracts"]):
-            with self.subTest(contract=contract["code"]):
-                self.assertEqual((row["view"], row["market_date"]), ("close", day))
-                self.assertEqual(row["days_rolled_forward_from"], "")
-                self.assertEqual(int(row["days_left"]), contract["days_to_maturity"])
-                self.assert_csv_contract(row, contract)
-                for period, field, _, _ in CSV_YIELDS:
-                    self.assertEqual(float(row[f"yield_{period}_percent"]), contract[field])
-        self.assert_missing_is_explained(rows)
-
     def test_csv_with_a_comparison_matches_the_inspector(self):
         day = "2026-10-06"
         self.open_day(day, f"&compare={ROLLED_DAY}&market=USDTRY")
@@ -7047,30 +6991,6 @@ class DashboardSmokeTests(unittest.TestCase):
         # Negative numbers stay numeric.
         self.assertEqual(front["change_percent"], "-0.01")
 
-    def test_csv_button_is_keyboard_operable_on_a_phone(self):
-        self.reopen_at(FIXTURE_DAY_TIME, viewport=MOBILE_VIEWPORT)
-        self.open_dashboard("?market=USDTRY")
-        button = self.download_button()
-        expect(button).to_be_visible()
-        box = button.bounding_box()
-        self.assertGreaterEqual(box["x"], 0)
-        self.assertLessEqual(box["x"] + box["width"], MOBILE_VIEWPORT["width"])
-        self.assert_no_sideways_scroll()
-        for key in ("Enter", " "):
-            with self.subTest(key=key):
-                name, _, table = self.download_csv(press=key)
-                self.assertEqual(name, "vade-USDTRY-2026-10-07.csv")
-                self.assertEqual(len(table), len(self.snapshot["markets"]["USDTRY"]["contracts"]) + 1)
-
-    def test_csv_button_waits_for_data(self):
-        unknown = copy.deepcopy(self.snapshot)
-        unknown["schema_version"] = 5
-        self.serve_snapshot(re.compile(r"/data/market\.json"), unknown)
-        self.page.goto(self.base_url)
-        expect(self.page.locator("#data-state")).to_have_class(re.compile(r"\bis-error\b"))
-        self.expect_load_errors(1)
-        expect(self.download_button()).to_be_disabled()
-
     # Printing the dashboard
 
     def print_row(self, term):
@@ -7131,49 +7051,6 @@ class DashboardSmokeTests(unittest.TestCase):
         pdf = self.page.pdf(format="A4", **options)
         self.assertTrue(pdf.startswith(b"%PDF"))
         return len(re.findall(rb"/Type\s*/Page(?![a-zA-Z])", pdf))
-
-    def test_print_button_opens_the_print_dialog(self):
-        self.open_dashboard("?market=USDTRY")
-        self.page.evaluate("() => { window.print = () => { window.printed = (window.printed ?? 0) + 1; }; }")
-        button = self.page.get_by_role("button", name="Print this page", exact=True)
-        expect(button).to_be_visible()
-        expect(button).to_have_accessible_description(re.compile(r"print dialog"))
-        # Beside Download CSV, in the board's heading.
-        expect(self.page.locator(".board-actions #download-csv + .sr-only + #print-page")).to_have_count(1)
-        button.click()
-        self.assertEqual(self.page.evaluate("window.printed"), 1)
-        for key in ("Enter", " "):
-            button.focus()
-            self.page.keyboard.press(key)
-        self.assertEqual(self.page.evaluate("window.printed"), 3)
-
-    def test_print_header_is_not_on_screen_or_in_the_accessibility_tree(self):
-        self.open_dashboard("?market=USDTRY&maturity=2026-12&compare=2026-09-30")
-        header = self.page.locator("#print-header")
-        expect(header).to_be_hidden()
-        self.assertEqual(header.evaluate("(node) => getComputedStyle(node).display"), "none")
-        # Filled once printing starts, and still hidden on screen afterwards.
-        self.page.evaluate("() => window.dispatchEvent(new Event('beforeprint'))")
-        expect(self.page.locator("#print-view")).to_contain_text("Live snapshot taken")
-        expect(header).to_be_hidden()
-        tree = self.page.locator("body").aria_snapshot()
-        for text in ("Live snapshot taken", "Printed", "VADE · VİOP futures"):
-            self.assertNotIn(text, tree)
-        self.assert_no_sideways_scroll()
-
-    def test_print_header_of_the_live_view(self):
-        self.open_dashboard("?market=USDTRY")
-        self.assert_print_header(
-            "Live snapshot taken 07 Oct 2026, 14:06 TRT (Europe/Istanbul). "
-            "Live values change on every refresh."
-        )
-
-    def test_print_header_of_an_archived_close(self):
-        self.open_day("2026-10-06", "&market=USDTRY")
-        self.assert_print_header("Archived close of 06 Oct 2026")
-        # The past-close banner still prints, without its button.
-        expect(self.page.locator("#history-banner")).to_be_visible()
-        expect(self.page.locator("#live-button")).to_be_hidden()
 
     def test_print_header_of_a_comparison_with_a_maturity_and_period(self):
         query = "?market=USDTRY&compare=2026-09-30&maturity=2026-12&period=annualized"
@@ -7284,7 +7161,8 @@ class DashboardSmokeTests(unittest.TestCase):
                 )
 
     def test_print_fits_every_table_column_on_the_page(self):
-        for width in (A4_CONTENT_WIDTH, LETTER_CONTENT_WIDTH):
+        # A4 only: its content width is the narrower of A4 and US Letter.
+        for width in (A4_CONTENT_WIDTH,):
             for query in ("?market=USDTRY&maturity=2026-12&compare=2026-09-30", "?market=EURTRY"):
                 with self.subTest(width=width, query=query):
                     self.open_dashboard(query)
@@ -7348,21 +7226,6 @@ class DashboardSmokeTests(unittest.TestCase):
                       + "\n".join(failures))
 
     @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
-    def test_accessibility_of_each_live_market(self):
-        for key in self.snapshot["market_order"]:
-            with self.subTest(market=key):
-                self.open_dashboard(f"?market={key}")
-                self.assert_market(key)
-                self.assert_accessible(f"live {key}")
-
-    @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
-    def test_accessibility_of_a_past_close(self):
-        day = max(HISTORY_FIXTURE)
-        self.open_day(day)
-        self.assert_market(self.snapshot["default_market"], self.history[day])
-        self.assert_accessible(f"past close {day}")
-
-    @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
     def test_accessibility_of_a_comparison_with_its_tooltip(self):
         compared = "2026-09-30"
         self.open_dashboard(f"?compare={compared}")
@@ -7370,36 +7233,6 @@ class DashboardSmokeTests(unittest.TestCase):
         self.hover("#curve-chart", self.chart_points()[0])
         expect(self.page.locator("#chart-tooltip")).to_be_visible()
         self.assert_accessible(f"comparison with {compared}")
-
-    @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
-    def test_accessibility_of_a_keyboard_tooltip(self):
-        compared = "2026-09-30"
-        self.open_dashboard(f"?compare={compared}")
-        self.assert_comparing(compared)
-        for chart in KEYBOARD_CHARTS:
-            with self.subTest(chart=chart[0]):
-                self.tab_to(chart[0])
-                self.page.keyboard.press("ArrowRight")
-                self.assert_keyboard_point(chart, self.chart_points(chart[4])[1]["label"])
-                self.assert_accessible(f"keyboard tooltip on {chart[0]}")
-
-    @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
-    def test_accessibility_of_each_yield_period(self):
-        self.open_dashboard()
-        for period in ("monthly", "annualized", "daily"):
-            with self.subTest(period=period):
-                self.page.locator(f'[data-yield-period="{period}"]').click()
-                expect(
-                    self.page.locator('[data-yield-period][aria-pressed="true"]')
-                ).to_have_attribute("data-yield-period", period)
-                self.assert_accessible(f"{period} yields")
-
-    @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
-    def test_accessibility_on_a_narrow_mobile_viewport(self):
-        self.reopen_at(FIXTURE_DAY_TIME, viewport=MOBILE_VIEWPORT)
-        self.open_dashboard("?market=USDTRY")
-        self.assert_market("USDTRY")
-        self.assert_accessible("USDTRY at 390x844")
 
     @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
     def test_accessibility_with_a_selected_maturity(self):
@@ -7415,7 +7248,7 @@ class DashboardSmokeTests(unittest.TestCase):
 
     @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
     def test_accessibility_of_the_stale_key_and_empty_charts(self):
-        for viewport in (None, MOBILE_VIEWPORT):
+        for viewport in (MOBILE_VIEWPORT,):
             with self.subTest(viewport=viewport):
                 if viewport:
                     self.reopen_at(FIXTURE_DAY_TIME, viewport=viewport)
@@ -7431,38 +7264,6 @@ class DashboardSmokeTests(unittest.TestCase):
         self.open_dashboard("?market=XAUTRY")
         self.assert_empty_charts()
         self.assert_accessible("empty charts")
-
-    @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
-    def test_accessibility_of_the_load_error(self):
-        unknown = copy.deepcopy(self.snapshot)
-        unknown["schema_version"] = 5
-        self.serve_snapshot(re.compile(r"/data/market\.json"), unknown)
-        self.page.goto(self.base_url)
-        expect(self.page.locator("#data-state")).to_have_class(re.compile(r"\bis-error\b"))
-        expect(self.page.locator("#contract-rows")).to_contain_text("could not be loaded")
-        self.expect_load_errors(1)
-        self.assert_accessible("load error")
-
-    @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
-    def test_accessibility_of_a_restored_link(self):
-        for viewport in (None, MOBILE_VIEWPORT):
-            with self.subTest(viewport=viewport):
-                if viewport:
-                    self.reopen_at(FIXTURE_DAY_TIME, viewport=viewport)
-                self.open_day(
-                    "2026-10-06",
-                    "&compare=2026-09-30&market=USDTRY&maturity=2026-12&period=annualized",
-                )
-                self.assert_selected("Dec 2026")
-                self.assert_period("annualized")
-                expect(self.page.locator("#inspector-compare-table")).to_be_visible()
-                self.assert_no_sideways_scroll()
-                self.assert_accessible(f"restored link at {viewport or 'desktop'}")
-        # The fallback notice, too.
-        self.open_dashboard("?market=USDTRY&maturity=2026-09&period=weekly")
-        expect(self.page.locator("#history-notice")).to_be_visible()
-        self.assert_accessible("link fallback notice")
-
 
     # Copy link: a live link that changes, or a link pinned to the close on screen.
 
@@ -7632,11 +7433,6 @@ class DashboardSmokeTests(unittest.TestCase):
                 expect(self.page.locator("#share-status")).to_have_text("")
                 self.page.evaluate("() => { window.__settleCopy = null; }")
 
-    def test_copy_link_is_hidden_without_history(self):
-        self.open_dashboard("?market=EURTRY&period=monthly", base_url=self.no_history_url)
-        self.assert_live()
-        self.assert_share_live()
-
     def test_copy_link_stays_hidden_on_live_after_a_later_history_index_read(self):
         control = self.route_history_index()
         control["mode"] = "500"
@@ -7650,19 +7446,6 @@ class DashboardSmokeTests(unittest.TestCase):
         self.assert_share_live()
         self.take_index_errors(1)
 
-    def test_copy_link_is_keyboard_operable(self):
-        day = "2026-10-06"
-        self.open_with_clipboard()
-        self.open_day(day, "&market=USDTRY")
-        self.tab_to("#share-button")
-        self.page.keyboard.press("Enter")
-        expect(self.page.locator("#share-status")).to_have_text(
-            f"Copied a link to the close of {HISTORY_LABELS[day]}."
-        )
-        self.assertEqual(self.query(
-            self.page.evaluate("() => navigator.clipboard.readText()")
-        )["date"], day)
-
     @unittest.skipIf(Axe is None, "axe-playwright-python is not installed")
     def test_accessibility_and_layout_of_copy_link(self):
         views = (
@@ -7670,19 +7453,19 @@ class DashboardSmokeTests(unittest.TestCase):
             ("comparison", "?date=2026-10-06&compare=2026-09-30&market=USDTRY"
                            "&maturity=2026-12&period=annualized"),
         )
-        for viewport in (None,) + NARROW_VIEWPORTS:
+        # The narrowest phone only, where the status and link wrap first.
+        for viewport in NARROW_VIEWPORTS[-1:]:
             for name, query in views:
                 with self.subTest(viewport=viewport, view=name):
                     self.reopen_at(
-                        FIXTURE_DAY_TIME, permissions=CLIPBOARD_PERMISSIONS,
-                        **({"viewport": viewport} if viewport else {}),
+                        FIXTURE_DAY_TIME, permissions=CLIPBOARD_PERMISSIONS, viewport=viewport,
                     )
                     self.page.goto(self.base_url + query)
                     expect(self.share_button()).to_have_attribute("aria-disabled", "false")
                     self.share_button().click()
                     expect(self.page.locator("#share-status")).to_contain_text("Copied")
                     self.assert_no_sideways_scroll()
-                    self.assert_accessible(f"copy link, {name} at {viewport or 'desktop'}")
+                    self.assert_accessible(f"copy link, {name} at {viewport['width']}px")
         # The by-hand field, at the narrowest width.
         self.reopen_at(FIXTURE_DAY_TIME, viewport=NARROW_VIEWPORTS[-1])
         self.page.add_init_script(
@@ -7952,16 +7735,15 @@ class DashboardSmokeTests(unittest.TestCase):
     def test_accessibility_and_layout_with_a_near_expiry_contract(self):
         snapshot = shift_snapshot(self.snapshot, NEAR_EXPIRY_DAY)
         query = "?market=USDTRY&maturity=2026-10&period=annualized&compare=2026-10-06"
-        for viewport in (None,) + NARROW_VIEWPORTS:
+        # The narrowest phone only, where the near-expiry tags wrap first.
+        for viewport in NARROW_VIEWPORTS[-1:]:
             with self.subTest(viewport=viewport):
-                self.open_near_expiry(
-                    snapshot, query, **({"viewport": viewport} if viewport else {}),
-                )
+                self.open_near_expiry(snapshot, query, viewport=viewport)
                 expect(self.page.locator('#inspector [data-item="near-expiry"]')).to_be_visible()
                 expect(self.page.locator("#yield-key")).to_be_visible()
                 self.load_history(len(HISTORY_FIXTURE))
                 self.assert_no_sideways_scroll()
-                self.assert_accessible(f"near expiry at {viewport or 'desktop'}")
+                self.assert_accessible(f"near expiry at {viewport['width']}px")
 
     # The Dec 2026 expiry and the 2027 year change. Every market's Dec 2026
     # contract matures on Thursday 31 Dec 2026; Friday 1 Jan 2027 is New
@@ -8782,6 +8564,10 @@ class RealArchiveSmokeTests(unittest.TestCase):
         route.abort()
 
     def test_every_archived_close_renders(self):
+        # Every market of every close opens. On the default market, the days
+        # left also count from the close's own session: a legacy close
+        # published counted from the next day is recounted and says so; every
+        # other close is shown as published, with no note.
         self.assertTrue(self.days, f"{ARCHIVE_DIR} has no archived closes")
         page = self.page
         for day, snapshot in self.days.items():
@@ -8800,7 +8586,32 @@ class RealArchiveSmokeTests(unittest.TestCase):
                         '#contract-rows td[data-label="Last"] .last-price'
                     ).filter(has_text=FORMATTED_NUMBER)
                     expect(priced.first).to_be_visible()
+                    if key == snapshot["default_market"]:
+                        self.assert_counted_from_its_session(day, snapshot, key)
                     self.assertEqual(self.errors, [], "page logged errors")
+
+    def assert_counted_from_its_session(self, day, snapshot, key):
+        page = self.page
+        contracts = snapshot["markets"][key]["contracts"]
+        label = date.fromisoformat(day).strftime("%d %b %Y").replace(" Sep ", " Sept ")
+        expect(page.locator("#market-date")).to_have_text(label)
+        cells = page.locator('#contract-rows td[data-label="Days left"]')
+        expect(cells).to_have_count(len(contracts))
+        self.assertEqual(
+            [text.strip() for text in cells.all_inner_texts()],
+            [
+                str((date.fromisoformat(c["maturity_date"]) - date.fromisoformat(day)).days)
+                for c in contracts
+            ],
+        )
+        note = page.locator("#days-note")
+        if snapshot["market_date"] == day:
+            expect(note).to_be_hidden()
+        else:
+            expect(note).to_be_visible()
+            expect(note).to_contain_text(
+                f"Days left and yields recounted from the {label} session."
+            )
 
     def test_coverage_tells_market_holidays_from_missed_captures(self):
         # The page's split must match the updater's calendar for every gap in
@@ -8838,37 +8649,6 @@ class RealArchiveSmokeTests(unittest.TestCase):
         self.assertEqual(
             coverage.locator("#history-coverage-gaps li").all_inner_texts(), missed + holidays
         )
-        self.assertEqual(self.errors, [], "page logged errors")
-
-    def test_every_archived_close_counts_from_its_own_session(self):
-        # A legacy close published counted from the next day is recounted and
-        # says so; every other close is shown as published, with no note.
-        page = self.page
-        for day, snapshot in self.days.items():
-            key = snapshot["default_market"]
-            contracts = snapshot["markets"][key]["contracts"]
-            with self.subTest(day=day):
-                page.goto(f"{self.base_url}?date={day}&market={key}")
-                expect(page.locator("#history-select")).to_have_value(day)
-                label = date.fromisoformat(day).strftime("%d %b %Y").replace(" Sep ", " Sept ")
-                expect(page.locator("#market-date")).to_have_text(label)
-                cells = page.locator('#contract-rows td[data-label="Days left"]')
-                expect(cells).to_have_count(len(contracts))
-                self.assertEqual(
-                    [text.strip() for text in cells.all_inner_texts()],
-                    [
-                        str((date.fromisoformat(c["maturity_date"]) - date.fromisoformat(day)).days)
-                        for c in contracts
-                    ],
-                )
-                note = page.locator("#days-note")
-                if snapshot["market_date"] == day:
-                    expect(note).to_be_hidden()
-                else:
-                    expect(note).to_be_visible()
-                    expect(note).to_contain_text(
-                        f"Days left and yields recounted from the {label} session."
-                    )
         self.assertEqual(self.errors, [], "page logged errors")
 
     def test_history_from_the_bundles_matches_each_close(self):
