@@ -926,6 +926,12 @@ function trendWindows(trend) {
   return Array.isArray(trend.windows) && trend.windows.length ? trend.windows : [trend];
 }
 
+// The windows whose pace was measured: the ones the projection's window was
+// actually chosen from. A window without history drops out of the comparison.
+function measuredWindows(trend) {
+  return trendWindows(trend).filter((entry) => hasNumber(entry.daily_factor));
+}
+
 // "365, 180 and 30" for the lookbacks a trend compared.
 function lookbackList(windows) {
   const days = windows.map((entry) => entry.lookback_days);
@@ -961,7 +967,9 @@ function renderCarry(data) {
   if (elements.carrySection.hidden) return;
 
   const trend = data.spot_trend;
-  const windows = trendWindows(trend);
+  // Only the measured windows were compared; one without history is still
+  // listed below, but the pace was not chosen against it.
+  const windows = measuredWindows(trend);
   const compared = windows.length > 1;
   const contractSize = data.contract_size.toLocaleString("en-US");
   elements.trendLookback.textContent = compared ? "N" : (trend?.lookback_days ?? "N");
@@ -1599,7 +1607,7 @@ function renderInspector(contract) {
   const expectedSpot = contract.expected_spot_at_maturity;
   const profit = contract.expected_short_profit_try;
   const contractSize = data.contract_size.toLocaleString("en-US");
-  const windows = trendWindows(trend);
+  const windows = measuredWindows(trend);
   const noProjection =
     "No projection: the spot history was unavailable for this snapshot.";
   fillInspectorList(elements.inspectorCarry, [
@@ -2844,7 +2852,20 @@ function boardCsvColumns(data, { carry, compareDate, compareMarket }) {
   ];
 
   if (carry) {
+    // The spot trend the projection used, as published: with these,
+    // expected_spot_at_maturity = trend_end_spot × trend_daily_factor ^ days_left.
+    const trend = data.spot_trend;
+    const trendColumn = (name, field) => ({
+      name,
+      value: () => trend?.[field] ?? null,
+      gap: () => trend ? `no ${name}` : "no projection: no spot history",
+    });
     columns.push(
+      trendColumn("trend_lookback_days", "lookback_days"),
+      trendColumn("trend_start_date", "start_date"),
+      trendColumn("trend_start_spot", "start_spot"),
+      trendColumn("trend_end_spot", "end_spot"),
+      trendColumn("trend_daily_factor", "daily_factor"),
       {
         name: "expected_spot_at_maturity",
         value: (row) => row.now.contract.expected_spot_at_maturity,
