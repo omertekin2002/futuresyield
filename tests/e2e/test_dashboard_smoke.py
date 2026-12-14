@@ -151,7 +151,17 @@ CSV_COLUMNS = [
     "last", "change_percent", "bid", "ask", "volume", "last_trade_at", "stale",
     "premium_percent", "yield_1d_percent", "yield_30d_percent", "yield_365d_percent",
 ]
-CSV_CARRY_COLUMNS = ["expected_spot_at_maturity", "expected_short_profit_try"]
+# The spot trend the projection used: each column and its spot_trend field.
+CSV_TREND_COLUMNS = {
+    "trend_lookback_days": "lookback_days",
+    "trend_start_date": "start_date",
+    "trend_start_spot": "start_spot",
+    "trend_end_spot": "end_spot",
+    "trend_daily_factor": "daily_factor",
+}
+CSV_PROJECTION_COLUMNS = ["expected_spot_at_maturity", "expected_short_profit_try"]
+CSV_CARRY_COLUMNS = [*CSV_TREND_COLUMNS, *CSV_PROJECTION_COLUMNS]
+NO_SPOT_HISTORY = "no projection: no spot history"
 CSV_COMPARE_COLUMNS = [
     "compare_market_date", "compare_last", "compare_bid", "compare_ask",
     "compare_last_trade_at", "compare_stale", "compare_spot", "compare_premium_percent",
@@ -236,6 +246,20 @@ def set_yields(contract, spot):
     contract["annualized_yield_percent"] = (factor ** 365 - 1) * 100
 
 
+def set_carry(contract, market):
+    """Recompute a contract's projected spot and short profit as the updater does."""
+    trend = (market.get("spot_trend") or {}).get("daily_factor")
+    size = market.get("contract_size")
+    if not isinstance(size, (int, float)):
+        return
+    expected = market["spot"]["last"] * trend ** contract["days_to_maturity"] if trend else None
+    bid = contract.get("bid")
+    contract["expected_spot_at_maturity"] = expected
+    contract["expected_short_profit_try"] = (
+        (bid - expected) * size if expected is not None and isinstance(bid, (int, float)) else None
+    )
+
+
 def derive_day(snapshot, day, factor):
     """Return a test-only copy of snapshot, dated day, with prices scaled."""
     derived = copy.deepcopy(snapshot)
@@ -254,6 +278,13 @@ def derive_day(snapshot, day, factor):
         # The spot moves back with the trades, so it stays within their session.
         spot_time = datetime.fromisoformat(market["spot"]["updated_at"]) - timedelta(days=gap)
         market["spot"]["updated_at"] = spot_time.isoformat()
+        # The trend ends at the scaled spot, as the updater measures it, and
+        # keeps its daily factor.
+        trend = market.get("spot_trend")
+        for window in [trend, *trend.get("windows", [])] if trend else []:
+            for key in ("start_spot", "end_spot"):
+                if isinstance(window.get(key), (int, float)):
+                    window[key] *= factor
         for contract in market["contracts"]:
             for key in CONTRACT_PRICES:
                 if isinstance(contract.get(key), (int, float)):
@@ -276,6 +307,7 @@ def derive_day(snapshot, day, factor):
                             "annualized_premium_percent"):
                     contract[key] = None
             set_yields(contract, market["spot"]["last"])
+            set_carry(contract, market)
     return derived
 
 
@@ -2643,6 +2675,52 @@ class DashboardSmokeTests(unittest.TestCase):
         expect(self.page.locator("#trend-windows > li.is-used")).to_have_attribute(
             "data-lookback", "180"
         )
+        # The pace was chosen from the measured windows only, and says so.
+        expect(self.page.locator("#trend-formula-label")).to_have_text(
+            "Daily appreciation · highest for N = 365 and 180"
+        )
+        expect(self.page.locator("#carry-summary")).to_contain_text(
+            "At the 180-day average pace of +0.0541% a day, the highest of the "
+            "365 and 180-day paces, "
+        )
+        expect(self.page.locator("#carry-footnote")).to_contain_text(
+            "rising at the highest of its average daily paces over the last 365 and 180 days"
+        )
+        self.select_button("Oct 2026").click()
+        self.assert_selected("Oct 2026")
+        self.assertEqual(
+            self.inspector()["trend-window"]["detail"],
+            "180 days · highest of the 365 and 180-day paces",
+        )
+
+    def test_carry_with_one_measured_trend_window_names_only_it(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        windows = snapshot["markets"]["USDTRY"]["spot_trend"]["windows"]
+        windows[0] = {"lookback_days": 365, "daily_factor": None}
+        windows[2] = {"lookback_days": 30, "daily_factor": None}
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+
+        # Every window is still listed, the unmeasured ones as such.
+        items = self.page.locator("#trend-windows > li")
+        expect(items.locator("small")).to_have_text([
+            "No history for this window",
+            "10 Apr 2026 → 07 Oct 2026",
+            "No history for this window",
+        ])
+        # Nothing was compared, so the wording is the single window's.
+        expect(self.page.locator("#trend-formula-label")).to_have_text("Daily appreciation")
+        expect(self.page.locator("#trend-lookback")).to_have_text("180")
+        expect(self.page.locator("#carry-summary")).to_have_text(
+            re.compile(r"^At the 180-day average pace of \+0\.0541% a day, \d+ of ")
+        )
+        expect(self.page.locator("#carry-footnote")).not_to_contain_text("highest")
+        expect(self.page.locator("#carry-footnote")).to_contain_text(
+            "The window starts at the last daily close on or before 180 days ago."
+        )
+        self.select_button("Oct 2026").click()
+        self.assert_selected("Oct 2026")
+        self.assertEqual(self.inspector()["trend-window"]["detail"], "180 days")
 
     def test_carry_from_a_snapshot_without_trend_windows(self):
         """Closes archived before the comparison have a single 180-day trend."""
@@ -6797,7 +6875,7 @@ class DashboardSmokeTests(unittest.TestCase):
                 self.assert_csv_contract(row, contract)
                 for period, field, _, _ in CSV_YIELDS:
                     self.assertEqual(float(row[f"yield_{period}_percent"]), contract[field])
-                for field in CSV_CARRY_COLUMNS:
+                for field in CSV_PROJECTION_COLUMNS:
                     if isinstance(contract.get(field), (int, float)):
                         self.assertEqual(float(row[field]), contract[field])
                     else:
@@ -6833,6 +6911,120 @@ class DashboardSmokeTests(unittest.TestCase):
         # The board shows the same numbers, rounded.
         for text, row in zip(self.column("#contract-rows", "Daily yield · 1D"), rows):
             self.assertAlmostEqual(self.number(text), float(row["yield_1d_percent"]), delta=1e-4)
+        self.assert_missing_is_explained(rows)
+
+    def assert_csv_trend(self, rows, market):
+        """Each row carries the market's published spot trend, and its expected
+        spot is trend_end_spot × trend_daily_factor ^ days_left."""
+        trend = market["spot_trend"]
+        projected = 0
+        for row in rows:
+            with self.subTest(maturity=row["maturity_month"]):
+                self.assertEqual(int(row["trend_lookback_days"]), trend["lookback_days"])
+                self.assertEqual(row["trend_start_date"], trend["start_date"])
+                for column in ("trend_start_spot", "trend_end_spot", "trend_daily_factor"):
+                    self.assertEqual(float(row[column]), trend[CSV_TREND_COLUMNS[column]])
+                if row["expected_spot_at_maturity"] == "":
+                    continue
+                projected += 1
+                expected = (
+                    float(row["trend_end_spot"])
+                    * float(row["trend_daily_factor"]) ** int(row["days_left"])
+                )
+                self.assertAlmostEqual(
+                    float(row["expected_spot_at_maturity"]) / expected, 1, places=12,
+                )
+        self.assertGreater(projected, 0)
+
+    def test_csv_trend_columns_reproduce_the_live_projection(self):
+        self.open_dashboard("?market=USDTRY")
+        _, _, table = self.download_csv()
+        header = table[0]
+        start = header.index("trend_lookback_days")
+        self.assertEqual(
+            header[start:start + len(CSV_CARRY_COLUMNS)], CSV_CARRY_COLUMNS,
+        )
+        rows = self.csv_rows(table)
+        self.assertEqual({row["trend_lookback_days"] for row in rows}, {"180"})
+        self.assert_csv_trend(rows, self.snapshot["markets"]["USDTRY"])
+        # Full precision, as the snapshot stores it.
+        self.assertEqual(rows[0]["trend_daily_factor"], "1.0005411124892034")
+        self.assert_missing_is_explained(rows)
+
+    def test_csv_trend_columns_name_a_shorter_window_when_it_won(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        market = snapshot["markets"]["USDTRY"]
+        market["spot_trend"] = {**market["spot_trend"], **market["spot_trend"]["windows"][2]}
+        for contract in market["contracts"]:
+            set_carry(contract, market)
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+        _, _, table = self.download_csv()
+        rows = self.csv_rows(table)
+        self.assertEqual({row["trend_lookback_days"] for row in rows}, {"30"})
+        self.assertEqual({row["trend_start_date"] for row in rows}, {"2026-09-07"})
+        self.assert_csv_trend(rows, market)
+
+    def test_csv_trend_columns_of_a_close_without_trend_windows(self):
+        """A close archived before 8 Dec 2026 has a single 180-day trend."""
+        day = "2026-10-05"
+        close = copy.deepcopy(self.history[day])
+        market = close["markets"]["USDTRY"]
+        del market["spot_trend"]["windows"]
+        del market["spot_trend"]["selection"]
+        self.serve_snapshot(re.compile(rf"/data/history/{day}\.json"), close)
+        self.open_day(day, "&market=USDTRY")
+        _, _, table = self.download_csv()
+        rows = self.csv_rows(table)
+        self.assertEqual({row["view"] for row in rows}, {"close"})
+        self.assertEqual({row["trend_lookback_days"] for row in rows}, {"180"})
+        self.assert_csv_trend(rows, market)
+        self.assert_missing_is_explained(rows)
+
+    def test_csv_trend_columns_of_a_recounted_close(self):
+        """A close published counted from the next day keeps its trend as
+        published; days left are recounted, and the identity still holds."""
+        published = self.serve_misdated()
+        self.open_day(MISDATED_DAY, "&market=USDTRY")
+        _, _, table = self.download_csv()
+        rows = self.csv_rows(table)
+        market = published["markets"]["USDTRY"]
+        self.assertEqual(
+            [int(row["days_left"]) for row in rows],
+            [c["days_to_maturity"] + 1 for c in market["contracts"]],
+        )
+        self.assert_csv_trend(rows, market)
+        self.assert_missing_is_explained(rows)
+
+    def test_csv_trend_columns_of_a_rolled_forward_live_snapshot(self):
+        self.reopen_at(NEXT_DAY_TIME)
+        self.open_dashboard("?market=USDTRY")
+        _, _, table = self.download_csv()
+        rows = self.csv_rows(table)
+        self.assertEqual({row["days_rolled_forward_from"] for row in rows}, {"2026-10-07"})
+        self.assert_csv_trend(rows, self.snapshot["markets"]["USDTRY"])
+
+    def test_csv_without_a_spot_trend_says_why_once(self):
+        snapshot = copy.deepcopy(self.snapshot)
+        market = snapshot["markets"]["USDTRY"]
+        market["spot_trend"] = None
+        for contract in market["contracts"]:
+            contract["expected_spot_at_maturity"] = None
+            contract["expected_short_profit_try"] = None
+        self.serve_snapshot(re.compile(r"/data/market\.json"), snapshot)
+        self.open_dashboard("?market=USDTRY")
+        expect(self.page.locator("#carry-summary")).to_contain_text(
+            "The spot history was unavailable"
+        )
+        _, raw, table = self.download_csv()
+        self.assert_csv_format(raw, table)
+        self.assertEqual(table[0], CSV_COLUMNS + CSV_CARRY_COLUMNS + ["missing"])
+        rows = self.csv_rows(table)
+        for row in rows:
+            with self.subTest(maturity=row["maturity_month"]):
+                for column in [*CSV_TREND_COLUMNS, "expected_spot_at_maturity"]:
+                    self.assertEqual(row[column], "", column)
+                self.assertEqual(row["missing"].split("; ").count(NO_SPOT_HISTORY), 1)
         self.assert_missing_is_explained(rows)
 
     def test_csv_of_markets_without_a_carry_table(self):

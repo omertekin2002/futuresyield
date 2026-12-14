@@ -287,8 +287,9 @@ that with the price a short could sell at today:
   `start_spot`, `days`, `daily_factor`, …), `selection: "highest_daily_factor"`,
   and `windows`, all three windows in order of lookback. A window whose history
   cannot be read is listed with `daily_factor: null` and left out of the
-  comparison. Closes archived before this change have a single 180-day trend
-  and no `windows`.
+  comparison, and the dashboard's wording names only the windows that were
+  measured. Closes archived before this change (8 Dec 2026) have a single
+  180-day trend and no `windows`.
 - **Expected spot at maturity** = `spot today × daily appreciation^(days left)`
 - **Expected profit** = `(bid − expected spot at maturity) × 1,000` TRY per
   contract, since one VİOP USD/TRY contract is 1,000 USD.
@@ -592,7 +593,11 @@ gram). Times are ISO 8601 with an offset, as the snapshot stores them.
 | `stale` | `true` if the contract last traded before the market's latest quote day, as the board's **stale** tag |
 | `premium_percent` | Last price against spot, in percent |
 | `yield_1d_percent`, `yield_30d_percent`, `yield_365d_percent` | Compounded implied yield over 1, 30 and 365 days, in percent |
-| `expected_spot_at_maturity` | USD/TRY only: spot projected to maturity at the highest of its 365-, 180- and 30-day paces, in `spot_unit` |
+| `trend_lookback_days` | USD/TRY only: the lookback, in days, of the spot-trend window the projection used, as the snapshot's `spot_trend.lookback_days`: since 8 Dec 2026 the highest of the 365-, 180- and 30-day paces, before that always 180 |
+| `trend_start_date`, `trend_start_spot` | USD/TRY only: the daily close that window starts from, and its spot, in `spot_unit` |
+| `trend_end_spot` | USD/TRY only: the spot the window ends at and the projection starts from, in `spot_unit` |
+| `trend_daily_factor` | USD/TRY only: the window's daily appreciation, `(trend_end_spot / trend_start_spot)^(1 / days)`, in full precision |
+| `expected_spot_at_maturity` | USD/TRY only: `trend_end_spot × trend_daily_factor ^ days_left`, spot projected to maturity at the pace of the window in `trend_lookback_days`, in `spot_unit` |
 | `expected_short_profit_try` | USD/TRY only: expected profit from shorting one contract at the bid, in TRY |
 | `compare_market_date` | With a comparison: the compared close's date |
 | `compare_last`, `compare_bid`, `compare_ask` | The same maturity's prices on the compared close, matched by maturity month |
@@ -605,8 +610,12 @@ gram). Times are ISO 8601 with an offset, as the snapshot stores them.
 | `delta_yield_1d_pp`, `delta_yield_30d_pp`, `delta_yield_365d_pp` | Change in each yield, in percentage points |
 | `missing` | Why each empty value cell in the row is empty |
 
-The two `expected_*` columns are present only for USD/TRY, the market with a
-carry table, and left out for EUR/TRY and XAU/TRY. The `compare_*` and
+The five `trend_*` and two `expected_*` columns are present only for USD/TRY,
+the market with a carry table, and left out for EUR/TRY and XAU/TRY. The
+`trend_*` columns repeat the spot trend as the snapshot published it, so a row
+of a recounted or rolled-forward day still reproduces its expected spot from
+its own `days_left`. A snapshot without a spot trend leaves them empty, with
+`no projection: no spot history` in `missing`. The `compare_*` and
 `delta_*` columns are present only while a comparison is loaded, and left out
 otherwise. Every change is the day on screen minus the compared close, exactly
 as the inspector's **Comparison** table computes it, and the compared close
@@ -826,7 +835,8 @@ unusual point can be checked without reading across the board:
   and the 1D, 30D and 365D yields `(factor^n − 1) × 100`, with the period the
   yield chart shows marked **In chart**.
 - **Short carry,** USD/TRY only: the trend window in use (the highest of the
-  365-, 180- and 30-day paces) and its daily
+  measured 365-, 180- and 30-day paces, or the single 180-day window of a
+  close archived before 8 Dec 2026) and its daily
   appreciation, expected spot `spot × daily appreciation^(days left)` and
   expected profit `(bid − expected spot) × 1,000` TRY.
 - **Comparison,** only while a comparison close is on: a table with a row
